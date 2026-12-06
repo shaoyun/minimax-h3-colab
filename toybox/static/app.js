@@ -733,6 +733,19 @@ async function openSettings() {
   $("#cfgOaModel").value = rw.openai.model || "";
   for (const id of ["#gemResult", "#oaResult"]) { $(id).textContent = ""; $(id).className = "vres"; }
   showProvider(rw.provider || "local");
+  if ($("#cfgAttnBackend")) {
+    $("#cfgAttnBackend").value = c.attention_backend || "comfy_kitchen";
+  }
+  if ($("#cfgAttnStatus")) {
+    const ast = state.config.attention_status || c.attention_status || {};
+    if (ast.available) {
+      $("#cfgAttnStatus").textContent = `SageAttention 已就绪（来源：${ast.source || "已安装"}${ast.cache_key ? " · " + ast.cache_key : ""}），可与 Comfy Kitchen INT8 无缝切换对比。`;
+    } else if (ast.error) {
+      $("#cfgAttnStatus").textContent = `SageAttention 当前不可用（${ast.error}），已自动回退到 Comfy Kitchen INT8。`;
+    } else {
+      $("#cfgAttnStatus").textContent = "当前实例未预装 SageAttention；选择 SageAttention 时将自动回退至 Comfy Kitchen INT8（下次启动可在 ColabStudio 选择 SageAttention 触发单架构编译并缓存至 Drive）。";
+    }
+  }
   $("#cfgUrl").value = c.comfy_url;
   $("#cfgLoras").innerHTML = lora_nodes.map(l => `
     <div class="lora-row"><span class="lname" title="${esc(l.name)}">${esc(l.name)} <span class="hint">×${(+l.strength).toFixed(2)}</span></span>
@@ -771,6 +784,7 @@ async function saveSettings() {
     openai: { base_url: $("#cfgOaUrl").value.trim(), api_key: keyValue($("#cfgOaKey")), model: $("#cfgOaModel").value.trim() },
   });
   c.comfy_url = $("#cfgUrl").value.trim();
+  if ($("#cfgAttnBackend")) c.attention_backend = $("#cfgAttnBackend").value || "comfy_kitchen";
   const sel = [...document.querySelectorAll("[data-lora]")];
   c.loras = { drama: sel.filter(s => s.value === "drama").map(s => s.dataset.lora), action: sel.filter(s => s.value === "action").map(s => s.dataset.lora) };
   await api("api/config", c);

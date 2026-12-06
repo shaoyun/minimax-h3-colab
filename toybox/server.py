@@ -91,6 +91,8 @@ DEFAULT_CONFIG = {
     "extend": {"context_length": "22", "audio_context_length": 24, "tail_seconds": 3.0},
     # Colab: unload the 9B rewriter right after it answers, so it never sits in RAM next to the H3 models
     "free_after_rewrite": False,
+    # Attention backend for MiniMaxAttentionBackend node (comfy_kitchen | sage | pytorch)
+    "attention_backend": "comfy_kitchen",
     # 🤖 短片 Agent: the planner that turns refs + one instruction into a segment contract.
     # openai = any OpenAI-compatible server (the local MoE on llama.cpp by default);
     # gemini = Google API, key read from key_file at call time (never copied into config or the browser)
@@ -209,6 +211,7 @@ def public_config(cfg):
         sect = out[a][b]
         sect["has_key"] = bool(sect.get("api_key"))
         sect["api_key"] = ""
+    out["attention_backend"] = normalize_attention_backend(out.get("attention_backend"))
     return out
 
 
@@ -229,6 +232,9 @@ def save_config(new):
         if key:
             secrets[b] = key
     stored = deep_merge(load_json(CONFIG_PATH, {}), new)
+    if "attention_backend" in stored:
+        stored["attention_backend"] = normalize_attention_backend(stored.get("attention_backend"))
+    stored.pop("attention_status", None)
     for a, b in API_KEYS:  # keys written by older versions into config.json
         stored.get(a, {}).get(b, {}).pop("api_key", None)
     save_json(CONFIG_PATH, stored)
@@ -1186,6 +1192,67 @@ def bypass(wf, node_id, port="model"):
     del wf[node_id]
 
 
+_ATTN_NODE_STATE = {"ok": False}
+
+
+def normalize_attention_backend(value):
+    key = str(value or "").strip().lower()
+    if key in {"sage", "sageattention", "sage_attention", "sage attention"}:
+        return "sage"
+    if key in {"pytorch", "sdpa", "pytorch_attention", "pytorch attention"}:
+        return "pytorch"
+    return "comfy_kitchen"
+
+
+def has_attention_backend_node(cfg):
+    if _ATTN_NODE_STATE["ok"]:
+        return True
+    try:
+        info = comfy(cfg, "/object_info/MiniMaxAttentionBackend", timeout=5)
+        if "MiniMaxAttentionBackend" in (info or {}):
+            _ATTN_NODE_STATE["ok"] = True
+    except Exception:
+        pass
+    return _ATTN_NODE_STATE["ok"]
+
+
+def apply_attention_backend(wf, cfg):
+    if not isinstance(wf, dict):
+        return wf
+    backend = normalize_attention_backend((cfg or {}).get("attention_backend"))
+    if "331" in wf and isinstance(wf["331"], dict):
+        if has_attention_backend_node(cfg):
+            model_inp = (wf["331"].get("inputs") or {}).get("model")
+            wf["331"] = {
+                "class_type": "MiniMaxAttentionBackend",
+                "inputs": {
+                    "attention": backend,
+                    "model": model_inp,
+                },
+            }
+        elif backend == "sage":
+            bypass(wf, "331")
+        elif backend == "pytorch":
+            wf["331"].setdefault("inputs", {})["attention"] = "pytorch attention"
+        else:
+            wf["331"].setdefault("inputs", {})["attention"] = "comfy kitchen attention"
+    elif "iu" in wf and "iattn" not in wf and has_attention_backend_node(cfg):
+        wf["iattn"] = {
+            "class_type": "MiniMaxAttentionBackend",
+            "inputs": {
+                "attention": backend,
+                "model": ["iu", 0],
+            },
+        }
+        for node_id, node in wf.items():
+            if node_id == "iattn" or not isinstance(node, dict):
+                continue
+            for k, v in (node.get("inputs") or {}).items():
+                if v == ["iu", 0]:
+                    node["inputs"][k] = ["iattn", 0]
+    return wf
+
+
 def build_generate(cfg, final_text, chosen, task, req, size, src_job=None):
     wf = json.loads(TEMPLATE_PATH.read_text(encoding="utf-8"))
     # preview-only nodes are not needed behind a web frontend
@@ -1266,6 +1333,7 @@ def build_generate(cfg, final_text, chosen, task, req, size, src_job=None):
             bypass(wf, node_id)
         else:
             node["inputs"]["strength_model"] = round(node["inputs"]["strength_model"] * mult, 4)
+    apply_attention_backend(wf, cfg)
     return wf, wf[N_SAMPLER]["inputs"]["seed"]
 
 
@@ -1383,7 +1451,7 @@ def ph3_graph(cfg, prompt, w, h, refs, seed):
 
 def image_graph(cfg, prompt, w, h, refs, seed):
     if ph3_mode(cfg):
-        return ph3_graph(cfg, prompt, w, h, refs, seed)
+        return apply_attention_backend(ph3_graph(cfg, prompt, w, h, refs, seed), cfg)
     im = cfg["image"]
     g = {"iu": {"class_type": "UNETLoader", "inputs": {"unet_name": im["unet"], "weight_dtype": "default"}},
          "ic": {"class_type": "QwenImage21Cache", "inputs": {"model": ["iu", 0], "device": "auto", "dtype": "default"}},
@@ -1402,7 +1470,7 @@ def image_graph(cfg, prompt, w, h, refs, seed):
     for i, item in enumerate(refs, 1):  # the encoder's dynamic input: slot N must carry reference N
         g[f"ir{i}"] = {"class_type": "LoadImage", "inputs": {"image": item["comfy_name"]}}
         g[N_IMG_ENC]["inputs"][f"images.image_{i}"] = [f"ir{i}", 0]
-    return g
+    return apply_attention_backend(g, cfg)
 
 
 def check_image_wiring(entry, refs):
@@ -1976,8 +2044,17 @@ class Handler(BaseHTTPRequestHandler):
                 loras = [{"id": k, "name": v["inputs"]["lora_name"], "strength": v["inputs"]["strength_model"]}
                          for k, v in wf.items() if v["class_type"] == "LoraLoaderModelOnly"]
                 stats = load_json(STATS_PATH, DEFAULT_STATS)
+                attn_status = {}
+                for cand in (DATA.parent / "attention-status.json", ROOT / "attention-status.json"):
+                    if cand.is_file():
+                        attn_status = load_json(cand, {})
+                        break
+                if not isinstance(attn_status, dict):
+                    attn_status = {}
+                if has_attention_backend_node(cfg):
+                    attn_status["node_ready"] = True
                 return self.send_json({"config": public_config(cfg), "skills": load_skills(cfg), "aspects": list(ASPECTS), "image_sizes": list(IMAGE_SIZES),
-                                       "lora_nodes": loras, "rewrite_seconds": stats["rewrite"]})
+                                       "lora_nodes": loras, "rewrite_seconds": stats["rewrite"], "attention_status": attn_status})
             if url.path == "/api/models":
                 info = comfy(cfg, "/object_info/CLIPLoader")
                 names = info["CLIPLoader"]["input"]["required"]["clip_name"][0]
