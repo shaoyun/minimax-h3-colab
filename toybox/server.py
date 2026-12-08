@@ -17,6 +17,7 @@ import io
 import json
 import mimetypes
 import os
+import queue
 import random
 import re
 import shutil
@@ -93,6 +94,16 @@ DEFAULT_CONFIG = {
     "free_after_rewrite": False,
     # Attention backend for MiniMaxAttentionBackend node (comfy_kitchen | sage | pytorch)
     "attention_backend": "comfy_kitchen",
+    # Active video engine variant: prism | dwd | tela
+    "engine_variant": "prism",
+    "tela_url": "http://127.0.0.1:8765",
+    "tela_models_dir": "",
+    "accelerator": "L4",
+    "gpu_vram_gib": 0.0,
+    # Dual-decode mode (supported on dwd & tela): zero_vae | full_vae
+    "decode_mode": "zero_vae",
+    # DWD UltraFrame speed preset: 2+1 (3 steps) | 3+1 (4 steps)
+    "dwd_mode": "2+1",
     # 🤖 短片 Agent: the planner that turns refs + one instruction into a segment contract.
     # openai = any OpenAI-compatible server (the local MoE on llama.cpp by default);
     # gemini = Google API, key read from key_file at call time (never copied into config or the browser)
@@ -204,6 +215,81 @@ def load_config():
     return cfg
 
 
+DWD_SAMPLER_NODES = ("dwd_s1", "dwd_s2")
+DWD_DECODE_NODES = ("dwd_dec", "dwd_adec")
+DWD_MODE_MAP = {
+    "2+1": "2+1 Fast (3 steps — Recommended)",
+    "3+1": "3+1 Cinema (4 steps — Max Quality)",
+}
+DWD_MODE_STEPS = {
+    "2+1": (3, 2),
+    "3+1": (4, 3),
+}
+
+
+def normalize_engine_variant(value):
+    key = str(value or "").strip().lower()
+    if key in {"dwd", "ultraframe", "dwd_ultraframe", "dwd-ultraframe"}:
+        return "dwd"
+    if key in {"tela", "tela_pih3", "tela-pih3", "pih3"}:
+        return "tela"
+    return "prism"
+
+
+def normalize_decode_mode(value):
+    key = str(value or "").strip().lower()
+    if key in {"full", "full_vae", "vae", "5b_vae"}:
+        return "full_vae"
+    return "zero_vae"
+
+
+def normalize_dwd_mode(value):
+    key = str(value or "").strip().lower()
+    if key in {"3+1", "3_1", "cinema", "4step"}:
+        return "3+1"
+    return "2+1"
+
+
+def engine_capabilities(cfg):
+    variant = normalize_engine_variant((cfg or {}).get("engine_variant"))
+    img_installed = bool(((cfg or {}).get("image") or {}).get("installed", True))
+    if variant == "dwd":
+        return {
+            "variant": "dwd",
+            "supports_lora_intensity": False,
+            "supports_zero_vae": True,
+            "supports_refine_vae": True,
+            "supports_attention_backend": True,
+            "supports_image_tab": False,
+            "supports_local_rewriter": False,
+            "supports_extend": True,
+            "speed_presets": ["2+1", "3+1"],
+        }
+    if variant == "tela":
+        return {
+            "variant": "tela",
+            "supports_lora_intensity": False,
+            "supports_zero_vae": True,
+            "supports_refine_vae": True,
+            "supports_attention_backend": False,
+            "supports_image_tab": False,
+            "supports_local_rewriter": False,
+            "supports_extend": True,
+            "speed_presets": [],
+        }
+    return {
+        "variant": "prism",
+        "supports_lora_intensity": True,
+        "supports_zero_vae": False,
+        "supports_refine_vae": False,
+        "supports_attention_backend": True,
+        "supports_image_tab": img_installed,
+        "supports_local_rewriter": True,
+        "supports_extend": True,
+        "speed_presets": ["fast", "normal"],
+    }
+
+
 def public_config(cfg):
     """Config for the browser: API keys are never sent back, only whether one is stored."""
     out = copy.deepcopy(cfg)
@@ -212,13 +298,21 @@ def public_config(cfg):
         sect["has_key"] = bool(sect.get("api_key"))
         sect["api_key"] = ""
     out["attention_backend"] = normalize_attention_backend(out.get("attention_backend"))
+    out["engine_variant"] = normalize_engine_variant(out.get("engine_variant"))
+    out["decode_mode"] = normalize_decode_mode(out.get("decode_mode"))
+    out["dwd_mode"] = normalize_dwd_mode(out.get("dwd_mode"))
     return out
+
+
+READONLY_CFG_KEYS = ("engine_variant", "tela_url", "tela_models_dir", "accelerator", "gpu_vram_gib")
 
 
 def save_config(new):
     """An empty api_key from the form keeps the stored key; "__CLEAR__" removes it."""
     old = load_config()
     new = {k: new[k] for k in DEFAULT_CONFIG if k in new}
+    for rk in READONLY_CFG_KEYS:
+        new.pop(rk, None)
     for a, b in API_KEYS:
         sect = new.get(a, {}).get(b)
         if isinstance(sect, dict):
@@ -246,6 +340,8 @@ def save_config(new):
 def restore_inputs(cfg):
     """Library assets also live in ComfyUI's input folder. A fresh runtime (or a new ComfyUI) starts with
     that folder empty while the library on Drive is intact, so put the copies back before the first job."""
+    if normalize_engine_variant((cfg or {}).get("engine_variant")) == "tela":
+        return 0
     inp = Path(cfg["comfy_input_dir"])
     if not inp.is_dir():
         return 0
@@ -339,7 +435,12 @@ class Monitor(threading.Thread):
     def run(self):
         while True:
             try:
-                self.listen(load_config()["comfy_url"])
+                cfg = load_config()
+                if normalize_engine_variant(cfg.get("engine_variant")) == "tela":
+                    self.connected = False
+                    time.sleep(10)
+                    continue
+                self.listen(cfg["comfy_url"])
             except Exception:
                 pass
             self.connected = False
@@ -419,10 +520,16 @@ class Monitor(threading.Thread):
                 if node is None:
                     st["done"] = True
             elif kind == "progress":
-                if data.get("node") in (N_SAMPLER, N_IMG_SAMPLER):
+                if data.get("node") in (N_SAMPLER, N_IMG_SAMPLER) + DWD_SAMPLER_NODES:
                     st["max"] = data.get("max", 0)
-                    if not st["steps"] or st["steps"][-1][1] != data.get("value"):
-                        st["steps"].append((now, data.get("value")))
+                    node_id = data.get("node")
+                    val = int(data.get("value", 0))
+                    if node_id == "dwd_s2":
+                        val = int(st.get("s1_offset", 2)) + val
+                    else:
+                        st["s1_offset"] = max(int(st.get("s1_offset", 0)), int(data.get("max", 0)))
+                    if not st["steps"] or st["steps"][-1][1] != val:
+                        st["steps"].append((now, val))
             elif kind in ("execution_success", "execution_error", "execution_interrupted"):
                 st["done"] = True
                 st["finished"] = now
@@ -439,6 +546,39 @@ MONITOR = Monitor()
 REF_WORK = 1664 * 928 * 124
 DEFAULT_STATS = {"pre": 12.0, "low_step": 3.4, "high_step": 8.9, "transition": 1.6, "post": 16.0,
                  "rewrite": 25.0, "runs": 0}
+
+
+def stats_bucket_key(job):
+    variant = normalize_engine_variant((job or {}).get("engine_variant") or (job or {}).get("engine"))
+    decode_mode = normalize_decode_mode((job or {}).get("decode_mode")) if variant in ("dwd", "tela") else "full_vae"
+    return f"{variant}:{decode_mode}"
+
+
+def default_stats_for_bucket(bucket_key):
+    base = dict(DEFAULT_STATS)
+    if bucket_key.endswith(":zero_vae"):
+        base["post"] = 1.5
+    if bucket_key.startswith("dwd:"):
+        base["pre"] = 8.0
+    elif bucket_key.startswith("tela:"):
+        base["pre"] = 4.0
+    return base
+
+
+def stats_for_job(stats_doc, job):
+    key = stats_bucket_key(job)
+    buckets = stats_doc.get("buckets") if isinstance(stats_doc, dict) else None
+    if isinstance(buckets, dict) and isinstance(buckets.get(key), dict):
+        merged = default_stats_for_bucket(key)
+        merged.update(buckets[key])
+        return merged
+    if key == "prism:full_vae" and isinstance(stats_doc, dict) and "pre" in stats_doc:
+        merged = dict(DEFAULT_STATS)
+        for k in DEFAULT_STATS:
+            if k in stats_doc:
+                merged[k] = stats_doc[k]
+        return merged
+    return default_stats_for_bucket(key)
 
 
 def work_of(job):
@@ -471,7 +611,7 @@ def estimate(job, st, stats):
     steps = st["steps"]
     node = st.get("node")
     if not steps:
-        if node in (N_DECODE, N_ADECODE) or (node and st["nodes_seen"].get(N_SAMPLER)):
+        if node in (N_DECODE, N_ADECODE) + DWD_DECODE_NODES or (node and (st["nodes_seen"].get(N_SAMPLER) or st["nodes_seen"].get("dwd_s2"))):
             remain = max(2.0, post - (now - (st["node_since"] or now)))
             stage = "decode"
         else:
@@ -484,11 +624,11 @@ def estimate(job, st, stats):
         high_durs = [d for (t, s), d in zip(steps[1:], durs) if s > n_low + 1]
         if low_durs:
             low_step = sorted(low_durs)[len(low_durs) // 2]
-            high_step = low_step * stats["high_step"] / stats["low_step"]
+            high_step = low_step * stats["high_step"] / max(0.1, stats["low_step"])
         if high_durs:
             high_step = sorted(high_durs)[len(high_durs) // 2]
         since = now - steps[-1][0]
-        if node == N_SAMPLER and v < n_low + n_high:
+        if node in (N_SAMPLER,) + DWD_SAMPLER_NODES and v < n_low + n_high:
             stage = "low" if v < n_low else "high"
             if v < n_low:
                 remain = max(0.0, (n_low - v) * low_step - since) + stats["transition"] + n_high * high_step + post
@@ -496,7 +636,7 @@ def estimate(job, st, stats):
                 remain = max(0.0, (n_low + n_high - v) * high_step - since) + post
         else:
             stage = "decode"
-            remain = max(2.0, post - (now - (st["node_since"] or now)))
+            remain = max(1.0, post - (now - (st["node_since"] or now)))
     percent = max(1, min(99, int(100 * elapsed / (elapsed + remain))))
     return stage, percent, remain
 
@@ -520,11 +660,18 @@ def learn(job, st):
         sample["high_step"] = sorted(high)[len(high) // 2] / att
     if job.get("extend"):
         sample["post"] = max(0.0, sample["post"] - 12 / lin)
+    bkey = stats_bucket_key(job)
     with lock:
         stats = load_json(STATS_PATH, DEFAULT_STATS)
+        buckets = stats.setdefault("buckets", {})
+        bstats = buckets.get(bkey) or default_stats_for_bucket(bkey)
         for k, v in sample.items():
-            stats[k] = round(stats[k] * 0.6 + v * 0.4, 3) if stats.get("runs") else round(v, 3)
-        stats["runs"] = stats.get("runs", 0) + 1
+            bstats[k] = round(bstats[k] * 0.6 + v * 0.4, 3) if bstats.get("runs") else round(v, 3)
+        bstats["runs"] = bstats.get("runs", 0) + 1
+        buckets[bkey] = bstats
+        if bkey == "prism:full_vae":
+            for k, v in bstats.items():
+                stats[k] = v
         save_json(STATS_PATH, stats)
 
 
@@ -637,6 +784,8 @@ def add_output_to_library(cfg, job_id, folder=None):
         return dict(item, from_job=job_id)
     if job.get("full_video"):
         body, name = (OUTPUTS / job["full_video"]).read_bytes(), job["full_video"]
+    elif job.get("local_video"):
+        body, name = (OUTPUTS / job["local_video"]).read_bytes(), job["local_video"]
     else:
         v = job["video"]
         tmp = OUTPUTS / f"_lib_{job_id}.mp4"
@@ -1074,11 +1223,13 @@ def rewrite_openai(oa, rw, system, parts, max_tokens=None):
 
 
 def rewrite(cfg, req):
+    rw = cfg["rewriter"]
+    provider = rw.get("provider", "local")
+    if provider == "local" and not engine_capabilities(cfg).get("supports_local_rewriter"):
+        raise ValueError("当前引擎档位未内置本地 9B 改写模型，请在设定中切换 Gemini 或 OpenAI 兼容接口")
     tagged, chosen, task, src = collect(cfg, req, req["prompt"])
     duration = float(req["seconds"])
     system, parts = rewrite_message(cfg, tagged, chosen, task, duration, req.get("skill"), src)
-    rw = cfg["rewriter"]
-    provider = rw.get("provider", "local")
     t0 = time.time()
     if provider == "gemini":
         text = rewrite_gemini(rw["gemini"], rw, system, parts)
@@ -1253,6 +1404,387 @@ def apply_attention_backend(wf, cfg):
     return wf
 
 
+    # ---------------------------------------------------------------- DWD / Tela builders & helpers
+def snap_h3_frames(seconds):
+    f = max(22, min(362, round(float(seconds) * FPS)))
+    k = max(1, min(21, round((f - 5) / 17.0)))
+    return 17 * k + 5
+
+
+def dwd_stage1_size(width, height):
+    """Low-res Stage-1 size (~0.55x scale, mod 32) matching DWD UltraFrame 2+1 / 3+1 presets."""
+    return max(256, round32(width * 0.54)), max(256, round32(height * 0.54))
+
+
+def build_dwd_generate(cfg, final_text, chosen, task, req, size, src_job=None):
+    width, height = size
+    low_w, low_h = dwd_stage1_size(width, height)
+    dwd_mode = normalize_dwd_mode(req.get("dwd_mode") or cfg.get("dwd_mode"))
+    decode_mode = normalize_decode_mode(req.get("decode_mode") or cfg.get("decode_mode"))
+    mode_label = DWD_MODE_MAP[dwd_mode]
+    total_steps, low_steps = DWD_MODE_STEPS[dwd_mode]
+    frames = snap_h3_frames(req["seconds"])
+    seed = req.get("seed")
+    seed = int(seed) if seed not in (None, "", -1) else random.randint(0, 2**48)
+
+    wf = {
+        "dwd_u": {"class_type": "UNETLoader", "inputs": {"unet_name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors", "weight_dtype": "default"}},
+        "dwd_l": {"class_type": "DWDUltraFrameLoader", "inputs": {
+            "model": ["dwd_u", 0],
+            "adapter_name": "DWD_Ultraframe.safetensors",
+            "adapter_strength": 1.0,
+            "shift_video": 12.0,
+            "shift_audio": 6.0,
+            "enable_sparse_attention": True,
+            "dense_blocks": "0, 1",
+            "sparse_tau": 1.0,
+            "sparse_start_percent": 0.0,
+            "auto_download_if_missing": False,
+            "attention_preset": "Fast Sparse (dense 0,1 | tau 1.0 — Fastest)",
+        }},
+        "dwd_c": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "type": "minimax", "device": "default"}},
+        "dwd_v": {"class_type": "VAELoader", "inputs": {"vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"}},
+        "dwd_av": {"class_type": "VAELoader", "inputs": {"vae_name": "minimax_h3_audio_vae_fp32.safetensors"}},
+        "dwd_up_m": {"class_type": "LatentUpscaleModelLoader", "inputs": {"model_name": "h3_upscaler_lms_v0.1.safetensors"}},
+        "dwd_cfg": {"class_type": "DWDUltraFrameConfig", "inputs": {
+            "mode": mode_label,
+            "resolution_preset": "Custom (use Low-Res & High-Res below)",
+            "low_res_width": low_w,
+            "low_res_height": low_h,
+            "high_res_width": width,
+            "high_res_height": height,
+            "frames": frames,
+            "snap_valid_frames": True,
+            "model": ["dwd_l", 0],
+        }},
+    }
+
+    model_ref = ["dwd_l", 0]
+    if min(width, height) >= 1000 and has_chunk_ffn(cfg):
+        wf["401"] = {"class_type": "MiniMaxChunkFeedForward", "inputs": {"chunks": 4, "seq_threshold": 24576, "model": model_ref}}
+        model_ref = ["401", 0]
+    if has_attention_backend_node(cfg):
+        wf["331"] = {"class_type": "MiniMaxAttentionBackend", "inputs": {"attention": normalize_attention_backend(cfg.get("attention_backend")), "model": model_ref}}
+        model_ref = ["331", 0]
+
+    if task == "Ref2VA":
+        for stage, nid, ref_sz, w_idx, h_idx in (("s1", "dwd_cond1", "match", 0, 1), ("s2", "dwd_cond2", "max", 2, 3)):
+            cond = {
+                "clip": ["dwd_c", 0], "vae": ["dwd_v", 0], "audio_vae": ["dwd_av", 0],
+                "prompt": final_text, "width": ["dwd_cfg", w_idx], "height": ["dwd_cfg", h_idx],
+                "length": ["dwd_cfg", 4], "ref_image_size": ref_sz,
+            }
+            for i, item in enumerate(chosen["image"]):
+                if stage == "s1":
+                    wf[f"ri{i}"] = {"class_type": "LoadImage", "inputs": {"image": item["comfy_name"]}}
+                cond[f"ref_images.ref_image_{i}"] = [f"ri{i}", 0]
+            for i, item in enumerate(chosen["video"]):
+                if stage == "s1":
+                    wf[f"rv{i}"] = {"class_type": "LoadVideo", "inputs": {"file": item["comfy_name"]}}
+                    wf[f"rc{i}"] = {"class_type": "GetVideoComponents", "inputs": {"video": [f"rv{i}", 0]}}
+                cond[f"ref_videos.ref_video_{i}"] = [f"rc{i}", 0]
+                if item.get("has_audio") and item.get("use_audio", True):
+                    cond[f"ref_video_audios.ref_video_audio_{i}"] = [f"rc{i}", 1]
+            for i, item in enumerate(chosen["audio"]):
+                if stage == "s1":
+                    wf[f"ra{i}"] = {"class_type": "LoadAudio", "inputs": {"audio": item["comfy_name"]}}
+                cond[f"ref_audios.ref_audio_{i}"] = [f"ra{i}", 0]
+            wf[nid] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": cond}
+    else:
+        slots = {"I2VA": ["first_frame"], "FL2VA": ["first_frame", "last_frame"], "L2VA": ["last_frame"]}.get(task, [])
+        for stage, nid, w_idx, h_idx in (("s1", "dwd_cond1", 0, 1), ("s2", "dwd_cond2", 2, 3)):
+            cond = {
+                "clip": ["dwd_c", 0], "vae": ["dwd_v", 0], "prompt": final_text,
+                "width": ["dwd_cfg", w_idx], "height": ["dwd_cfg", h_idx], "length": ["dwd_cfg", 4],
+            }
+            for i, (slot, item) in enumerate(zip(slots, chosen["image"])):
+                if stage == "s1":
+                    wf[f"kf{i}"] = {"class_type": "LoadImage", "inputs": {"image": item["comfy_name"]}}
+                wf[f"ks_{stage}_{i}"] = {"class_type": "ImageScale", "inputs": {
+                    "image": [f"kf{i}", 0], "upscale_method": "lanczos",
+                    "width": ["dwd_cfg", w_idx], "height": ["dwd_cfg", h_idx], "crop": "center",
+                }}
+                cond[slot] = [f"ks_{stage}_{i}", 0]
+            wf[nid] = {"class_type": "MiniMaxH3ImageToVideo", "inputs": cond}
+
+    pos1 = ["dwd_cond1", 0]
+    pos2 = ["dwd_cond2", 0]
+    trim_src = None
+    if src_job:
+        ext = cfg["extend"]
+        wf["ev"] = {"class_type": "LoadVideo", "inputs": {"file": src_job["tail_name"]}}
+        wf["ec"] = {"class_type": "GetVideoComponents", "inputs": {"video": ["ev", 0]}}
+        wf["mc"] = {"class_type": "MiniMaxH3MotionContext", "inputs": {
+            "conditioning": pos1, "vae": ["dwd_v", 0], "latent": ["dwd_cond1", 1],
+            "context_length": str(ext["context_length"]), "audio_context_length": int(ext["audio_context_length"]),
+            "context_frames": ["ec", 0], "audio_vae": ["dwd_av", 0], "context_audio": ["ec", 1]}}
+        pos1 = ["mc", 0]
+        wf["mc2"] = {"class_type": "MiniMaxH3MotionContext", "inputs": {
+            "conditioning": pos2, "vae": ["dwd_v", 0], "latent": ["dwd_cond2", 1],
+            "context_length": str(ext["context_length"]), "audio_context_length": int(ext["audio_context_length"]),
+            "context_frames": ["ec", 0], "audio_vae": ["dwd_av", 0], "context_audio": ["ec", 1]}}
+        pos2 = ["mc2", 0]
+        trim_src = ["mc2", 1]
+
+    wf["dwd_sel"] = {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}}
+    wf["dwd_n1"] = {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}}
+    wf["dwd_g1"] = {"class_type": "BasicGuider", "inputs": {"model": model_ref, "conditioning": pos1}}
+    wf["dwd_s1"] = {"class_type": "SamplerCustomAdvanced", "inputs": {
+        "noise": ["dwd_n1", 0], "guider": ["dwd_g1", 0], "sampler": ["dwd_sel", 0],
+        "sigmas": ["dwd_cfg", 5], "latent_image": ["dwd_cond1", 1],
+    }}
+    wf["dwd_up"] = {"class_type": "MiniMaxH3LatentUpscaleWithModel", "inputs": {
+        "model": ["dwd_up_m", 0], "samples": ["dwd_s1", 1],
+        "width": ["dwd_cfg", 2], "height": ["dwd_cfg", 3],
+    }}
+    wf["dwd_n2"] = {"class_type": "RandomNoise", "inputs": {"noise_seed": seed + 1}}
+    wf["dwd_g2"] = {"class_type": "BasicGuider", "inputs": {"model": model_ref, "conditioning": pos2}}
+    wf["dwd_s2"] = {"class_type": "SamplerCustomAdvanced", "inputs": {
+        "noise": ["dwd_n2", 0], "guider": ["dwd_g2", 0], "sampler": ["dwd_sel", 0],
+        "sigmas": ["dwd_cfg", 6], "latent_image": ["dwd_up", 0],
+    }}
+
+    if decode_mode == "full_vae":
+        wf["dwd_dec"] = {"class_type": "VAEDecode", "inputs": {"samples": ["dwd_s2", 0], "vae": ["dwd_v", 0]}}
+    else:
+        wf["dwd_dec"] = {"class_type": "DWDUltraFrameDecode", "inputs": {"samples": ["dwd_s2", 0]}}
+    wf["dwd_adec"] = {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["dwd_s2", 0], "vae": ["dwd_av", 0]}}
+
+    images, audio = ["dwd_dec", 0], ["dwd_adec", 0]
+    if src_job:
+        wf["mt"] = {"class_type": "MiniMaxH3MotionContextTrim", "inputs": {
+            "images": images, "trim_frames": trim_src, "audio": audio, "fps": float(FPS), "match_tail": True}}
+        images, audio = ["mt", 0], ["mt", 1]
+    wf["cv"] = {"class_type": "CreateVideo", "inputs": {"images": images, "audio": audio, "fps": float(FPS)}}
+    wf["sv"] = {"class_type": "SaveVideo", "inputs": {"video": ["cv", 0], "filename_prefix": "H3Toybox/h3t",
+                                                      "format": "mp4", "format.codec": "h264"}}
+    return wf, seed, total_steps, low_steps, decode_mode
+
+
+def tela_request(cfg, method, path, payload=None, timeout=60):
+    base = (cfg.get("tela_url") or "http://127.0.0.1:8765").rstrip("/")
+    url = base + path
+    body = None
+    headers = {}
+    if payload is not None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(body))
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            ctype = r.headers.get("Content-Type", "")
+            if "application/json" in ctype or raw.lstrip().startswith(b"{"):
+                return json.loads(raw.decode("utf-8"))
+            return raw
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:800]
+        raise RuntimeError(f"Tela HTTP {e.code}：{detail}")
+
+
+def check_tela_zero_vae_guard(cfg, width, height, frames):
+    """Single-window VRAM threshold guard to prevent tela zero-VAE sliding-window HTTP 500."""
+    vram_gib = float(cfg.get("gpu_vram_gib") or 0.0)
+    if vram_gib <= 0.0:
+        return True, ""
+    mp = (width * height) / 1_000_000.0
+    frame_scale = max(1.0, float(frames) / 124.0)
+    if mp <= 1.15:
+        need_gib = 5.8 * frame_scale
+    elif mp <= 2.35:
+        need_gib = 8.7 * frame_scale
+    else:
+        need_gib = 12.0 * frame_scale
+    # Reserve ~1.5 GiB for runtime/host overhead on top of internal VRAM pool
+    if vram_gib - 1.5 < need_gib:
+        return False, f"当前显存 {vram_gib:.1f} GiB 低于单窗零 VAE 门槛（约需 {need_gib + 1.5:.1f} GiB），已自动切换完整 VAE 滑窗防报错"
+    return True, ""
+
+
+def build_tela_video_payload(cfg, final_text, chosen, task, req, size, src_job=None, out_path=None):
+    width, height = size
+    frames = snap_h3_frames(req["seconds"])
+    seed = req.get("seed")
+    seed_val = int(seed) if seed not in (None, "", -1) else random.randint(0, 2**48)
+    decode_mode = normalize_decode_mode(req.get("decode_mode") or cfg.get("decode_mode"))
+    eff_task = str(task)
+    if eff_task == "Ref2VA":
+        has_refs = any(chosen.get(k) for k in ("image", "video", "audio"))
+        if not src_job and not has_refs:
+            eff_task = "T2VA"
+        elif (
+            src_job
+            and not chosen.get("video")
+            and not chosen.get("audio")
+            and len(chosen.get("image") or []) == 1
+            and chosen["image"][0].get("extend_frame")
+        ):
+            eff_task = "I2VA"
+
+    fallback_reason = ""
+    if eff_task != "Ref2VA" and decode_mode == "zero_vae":
+        ok_win, reason = check_tela_zero_vae_guard(cfg, width, height, frames)
+        if not ok_win:
+            decode_mode = "full_vae"
+            fallback_reason = reason
+
+    acc = str(cfg.get("accelerator") or "L4").strip().upper()
+    if eff_task == "Ref2VA":
+        model = "minimax-h3-ref2va-nvfp4.safetensors" if acc == "G4" else "minimax-h3-ref2va-int4.safetensors"
+        refs = [str(media_path(item)) for kind in ("image", "video", "audio") for item in chosen[kind]]
+        payload = {
+            "model": model,
+            "prompt": final_text,
+            "size": f"{width}x{height}",
+            "frames": frames,
+            "seed": seed_val,
+            "audio": "generate",
+            "sampler": "lcm",
+            "cfg": 1.0,
+            "options": [
+                "lora=none",
+                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch",
+                "spark=on",
+                "ref-cache=auto",
+                "knots=1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0",
+            ],
+        }
+        if refs:
+            payload["refs"] = refs
+        if out_path is not None:
+            payload["out"] = str(out_path)
+        # Ref2VA uses Pika 6-step full VAE decode (not Pi-H3 DWD)
+        return payload, seed_val, 6, 0, "full_vae", "tela:ref2va_pika_6step", False, fallback_reason
+
+    options = ["lora=none", "shift=12/3", "spark=on"]
+    if decode_mode == "zero_vae":
+        options.append("dwd-adapter=pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors")
+    else:
+        options.append("lora=pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors:1.0")
+    payload = {
+        "model": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "prompt": final_text,
+        "size": f"{width}x{height}",
+        "frames": frames,
+        "seed": seed_val,
+        "audio": "generate",
+        "sampler": "piflow",
+        "steps": 4,
+        "cfg": 1.0,
+        "options": options,
+    }
+    if eff_task == "I2VA" and chosen["image"]:
+        payload["first_frame"] = str(media_path(chosen["image"][0]))
+    elif eff_task == "FL2VA" and len(chosen["image"]) >= 2:
+        payload["first_frame"] = str(media_path(chosen["image"][0]))
+        payload["last_frame"] = str(media_path(chosen["image"][1]))
+    elif eff_task == "L2VA" and chosen["image"]:
+        payload["last_frame"] = str(media_path(chosen["image"][0]))
+    if src_job and src_job.get("first_frame_path") and not payload.get("first_frame"):
+        payload["first_frame"] = src_job["first_frame_path"]
+    if out_path is not None:
+        payload["out"] = str(out_path)
+    return payload, seed_val, 4, 0, decode_mode, "tela:pih3_1_5_4step", True, fallback_reason
+
+
+SERVER_STARTED = time.time()
+_TELA_QUEUE = queue.Queue()
+_TELA_ACTIVE = set()
+_TELA_LOCK = threading.Lock()
+_TELA_WORKER_STARTED = False
+
+
+def _update_tela_job_record(job_id, fields):
+    with lock:
+        jobs = load_json(JOBS_PATH, [])
+        for j in jobs:
+            if j.get("id") == job_id:
+                j.update(fields)
+                break
+        save_json(JOBS_PATH, jobs)
+
+
+def _record_tela_stats(job, wall_s, post_s=None):
+    bkey = stats_bucket_key(job)
+    lin, _ = scales(job)
+    with lock:
+        stats = load_json(STATS_PATH, DEFAULT_STATS)
+        buckets = stats.setdefault("buckets", {})
+        bstats = buckets.get(bkey) or default_stats_for_bucket(bkey)
+        runs = int(bstats.get("runs") or 0)
+        wall_norm = max(1.0, float(wall_s))
+        bstats["wall"] = round(bstats["wall"] * 0.6 + wall_norm * 0.4, 3) if runs and bstats.get("wall") else round(wall_norm, 3)
+        if post_s is not None and post_s >= 0:
+            pnorm = max(0.1, float(post_s) / max(0.1, lin))
+            bstats["post"] = round(bstats["post"] * 0.6 + pnorm * 0.4, 3) if runs else round(pnorm, 3)
+        bstats["runs"] = runs + 1
+        buckets[bkey] = bstats
+        save_json(STATS_PATH, stats)
+
+
+def _run_tela_task(cfg, job_id, payload, out_name, tmp_name):
+    OUTPUTS.mkdir(parents=True, exist_ok=True)
+    tmp_dest = OUTPUTS / tmp_name
+    dest = OUTPUTS / out_name
+    try:
+        started_ts = time.time()
+        _update_tela_job_record(job_id, {"status": "running", "started": started_ts})
+        res = tela_request(cfg, "POST", "/render", payload, timeout=1800)
+        if not tmp_dest.is_file() or tmp_dest.stat().st_size <= 0:
+            raise RuntimeError("Tela 渲染完成但未生成有效的输出视频文件")
+        tmp_dest.replace(dest)
+        finished_ts = time.time()
+        with lock:
+            cur_job = next((dict(j) for j in load_json(JOBS_PATH, []) if j.get("id") == job_id), None)
+        if isinstance(res, dict) and cur_job:
+            wall_s = float(res.get("wall_ms") or 0.0) / 1000.0
+            decode_s = float(res.get("decode_ms") or 0.0) / 1000.0
+            if wall_s <= 0:
+                wall_s = max(1.0, finished_ts - started_ts)
+            _record_tela_stats(cur_job, wall_s, decode_s if res.get("decode_ms") is not None else None)
+        fields = {"local_video": out_name, "finished": finished_ts}
+        if cur_job and cur_job.get("extend"):
+            fields["status"] = "joining"
+            _update_tela_job_record(job_id, fields)
+            cur_job.update(fields)
+            threading.Thread(target=join_worker, args=(cfg, dict(cur_job)), daemon=True).start()
+        else:
+            fields["status"] = "done"
+            _update_tela_job_record(job_id, fields)
+    except Exception as e:
+        _update_tela_job_record(job_id, {"status": "error", "error": str(e), "finished": time.time()})
+    finally:
+        tmp_dest.unlink(missing_ok=True)
+        with _TELA_LOCK:
+            _TELA_ACTIVE.discard(job_id)
+
+
+def _tela_worker_loop():
+    while True:
+        item = _TELA_QUEUE.get()
+        try:
+            _run_tela_task(*item)
+        finally:
+            _TELA_QUEUE.task_done()
+
+
+def _ensure_tela_worker():
+    global _TELA_WORKER_STARTED
+    with _TELA_LOCK:
+        if _TELA_WORKER_STARTED:
+            return
+        threading.Thread(target=_tela_worker_loop, daemon=True, name="tela-worker").start()
+        _TELA_WORKER_STARTED = True
+
+
+def _enqueue_tela_job(cfg, job_id, payload, out_name, tmp_name):
+    _ensure_tela_worker()
+    with _TELA_LOCK:
+        _TELA_ACTIVE.add(job_id)
+    _TELA_QUEUE.put((cfg, job_id, payload, out_name, tmp_name))
+
+
 def build_generate(cfg, final_text, chosen, task, req, size, src_job=None):
     wf = json.loads(TEMPLATE_PATH.read_text(encoding="utf-8"))
     # preview-only nodes are not needed behind a web frontend
@@ -1354,21 +1886,66 @@ def generate(cfg, req):
     size = dims(req["aspect"], req["resolution"], auto_size)
 
     job_id = uuid.uuid4().hex[:12]
+    variant = normalize_engine_variant(cfg.get("engine_variant"))
     src_job = None
     if src:
         tail = f"h3t_tail_{job_id}.mp4"
         conform(LIBRARY / src["file"], Path(cfg["comfy_input_dir"]) / tail, *size, src.get("has_audio"),
                 tail=cfg["extend"]["tail_seconds"])
-        src_job = {"tail_name": tail}
-    wf, seed = build_generate(cfg, final_text, chosen, task, req, size, src_job)
-    prompt_id = queue_prompt(cfg, wf)
-    job = {"id": prompt_id, "created": time.time(), "status": "queued", "mode": mode, "task": task,
-           "prompt": req["prompt"], "final_prompt": final_text, "seed": seed, "aspect": req["aspect"],
-           "resolution": req["resolution"], "width": size[0], "height": size[1], "seconds": req["seconds"],
-           "intensity": req.get("intensity", "off"), "skill": req.get("skill") or "", "tray": req.get("tray", []),
-           "first_id": req.get("first_id"), "last_id": req.get("last_id"),
-           "fast": bool(req.get("fast", True)), "steps": wf[N_SCHED]["inputs"]["steps"],
-           "transition_step": wf[N_SAMPLER]["inputs"]["transition_step"]}
+        src_job = {"tail_name": tail, "first_frame_path": str(chosen["image"][-1]["path"]) if chosen["image"] and chosen["image"][-1].get("path") else ""}
+
+    tela_enqueue = None
+    if variant == "tela":
+        OUTPUTS.mkdir(parents=True, exist_ok=True)
+        prompt_id = f"tela_{job_id}"
+        out_name = f"tela_{prompt_id}.mp4"
+        tmp_name = f".{prompt_id}.tmp.mp4"
+        payload, seed, steps, trans_step, decode_mode, weight_profile, refine_eligible, fallback_reason = build_tela_video_payload(
+            cfg, final_text, chosen, task, req, size, src_job=src_job, out_path=OUTPUTS / tmp_name
+        )
+        job = {
+            "id": prompt_id, "created": time.time(), "status": "queued", "mode": mode, "task": task,
+            "engine": "tela", "engine_variant": "tela", "decode_mode": decode_mode,
+            "weight_profile": weight_profile, "refine_eligible": refine_eligible,
+            "prompt": req["prompt"], "final_prompt": final_text, "seed": seed, "aspect": req["aspect"],
+            "resolution": req["resolution"], "width": size[0], "height": size[1], "seconds": req["seconds"],
+            "intensity": "off", "skill": req.get("skill") or "", "tray": req.get("tray", []),
+            "first_id": req.get("first_id"), "last_id": req.get("last_id"),
+            "fast": True, "steps": steps, "transition_step": trans_step,
+        }
+        if fallback_reason:
+            job["decode_fallback_reason"] = fallback_reason
+        if req.get("refined_from"):
+            job["refined_from"] = req["refined_from"]
+        tela_enqueue = (cfg, prompt_id, payload, out_name, tmp_name)
+    elif variant == "dwd":
+        wf, seed, steps, trans_step, decode_mode = build_dwd_generate(cfg, final_text, chosen, task, req, size, src_job)
+        prompt_id = queue_prompt(cfg, wf)
+        dwd_mode = normalize_dwd_mode(req.get("dwd_mode") or cfg.get("dwd_mode"))
+        job = {
+            "id": prompt_id, "created": time.time(), "status": "queued", "mode": mode, "task": task,
+            "engine": "comfy", "engine_variant": "dwd", "decode_mode": decode_mode, "dwd_mode": dwd_mode,
+            "weight_profile": f"dwd:{dwd_mode}", "refine_eligible": decode_mode == "zero_vae",
+            "prompt": req["prompt"], "final_prompt": final_text, "seed": seed, "aspect": req["aspect"],
+            "resolution": req["resolution"], "width": size[0], "height": size[1], "seconds": req["seconds"],
+            "intensity": "off", "skill": req.get("skill") or "", "tray": req.get("tray", []),
+            "first_id": req.get("first_id"), "last_id": req.get("last_id"),
+            "fast": dwd_mode == "2+1", "steps": steps, "transition_step": trans_step,
+        }
+        if req.get("refined_from"):
+            job["refined_from"] = req["refined_from"]
+    else:
+        wf, seed = build_generate(cfg, final_text, chosen, task, req, size, src_job)
+        prompt_id = queue_prompt(cfg, wf)
+        job = {"id": prompt_id, "created": time.time(), "status": "queued", "mode": mode, "task": task,
+               "engine": "comfy", "engine_variant": "prism", "decode_mode": "full_vae",
+               "weight_profile": "prism:selflift", "refine_eligible": False,
+               "prompt": req["prompt"], "final_prompt": final_text, "seed": seed, "aspect": req["aspect"],
+               "resolution": req["resolution"], "width": size[0], "height": size[1], "seconds": req["seconds"],
+               "intensity": req.get("intensity", "off"), "skill": req.get("skill") or "", "tray": req.get("tray", []),
+               "first_id": req.get("first_id"), "last_id": req.get("last_id"),
+               "fast": bool(req.get("fast", True)), "steps": wf[N_SCHED]["inputs"]["steps"],
+               "transition_step": wf[N_SAMPLER]["inputs"]["transition_step"]}
     if src:
         job["extend"] = {"source_id": src["id"], "source_name": src["name"], "tail": src_job["tail_name"],
                          "has_audio": src.get("has_audio", False)}
@@ -1376,7 +1953,51 @@ def generate(cfg, req):
         jobs = load_json(JOBS_PATH, [])
         jobs.insert(0, job)
         save_json(JOBS_PATH, jobs)
+    if tela_enqueue is not None:
+        _enqueue_tela_job(*tela_enqueue)
     return job
+
+
+ALLOWED_REFINE_PROFILES = {"dwd:2+1", "dwd:3+1", "tela:pih3_1_5_4step"}
+
+
+def refine_job(cfg, job_id):
+    """Re-run a zero-VAE job with the exact same weights & seed using full Video VAE decode."""
+    with lock:
+        src_job = next((j for j in load_json(JOBS_PATH, []) if j["id"] == job_id), None)
+    if not src_job:
+        raise ValueError("找不到要精出的源任务")
+    if src_job.get("status") != "done":
+        raise ValueError("只有已完成的任务才能精出母带")
+    if normalize_decode_mode(src_job.get("decode_mode")) != "zero_vae":
+        raise ValueError("该任务已经是完整 VAE 输出，无需再次精出")
+    profile = src_job.get("weight_profile") or ""
+    steps = int(src_job.get("steps") or 0)
+    if not src_job.get("refine_eligible") or profile not in ALLOWED_REFINE_PROFILES or steps <= 2 or "2step" in profile:
+        raise ValueError("为防止换人换机位，严禁跨权重/从 2 步权重精出；仅支持同一套 4 步/UltraFrame 权重双解码切换")
+    cur_variant = normalize_engine_variant(cfg.get("engine_variant"))
+    job_variant = normalize_engine_variant(src_job.get("engine_variant") or cur_variant)
+    if job_variant != cur_variant:
+        raise ValueError(f"当前运行引擎为 {cur_variant}，与原任务引擎 {job_variant} 不一致，无法保证同权重同种子精出")
+    req = {
+        "mode": src_job.get("mode", "ref"),
+        "prompt": src_job["prompt"],
+        "final_prompt": src_job.get("final_prompt") or src_job["prompt"],
+        "tray": src_job.get("tray", []),
+        "first_id": src_job.get("first_id"),
+        "last_id": src_job.get("last_id"),
+        "seconds": src_job["seconds"],
+        "aspect": src_job["aspect"],
+        "resolution": src_job["resolution"],
+        "intensity": src_job.get("intensity", "off"),
+        "skill": src_job.get("skill", ""),
+        "seed": src_job["seed"],
+        "fast": src_job.get("fast", True),
+        "dwd_mode": src_job.get("dwd_mode") or "2+1",
+        "decode_mode": "full_vae",
+        "refined_from": src_job["id"],
+    }
+    return generate(cfg, req)
 
 
 # ---------------------------------------------------------------- 🖼 picture generation (Qwen-Image 2.1)
@@ -1516,6 +2137,8 @@ def rewrite_image_prompt(cfg, tagged, refs):
 
 
 def generate_image(cfg, req):
+    if not engine_capabilities(cfg).get("supports_image_tab"):
+        raise ValueError("当前引擎档位未内置 P-H3 生图模型，请在 ColabStudio 切换至 PRISM 档位")
     if not req.get("prompt", "").strip():
         raise ValueError("请先写一段描述喔")
     if not cfg["image"].get("installed", True):  # Colab: the picture models are an optional download
@@ -1536,6 +2159,8 @@ def generate_image(cfg, req):
         jobs = load_json(JOBS_PATH, [])
         jobs.insert(0, job)
         save_json(JOBS_PATH, jobs)
+    if tela_enqueue is not None:
+        _enqueue_tela_job(*tela_enqueue)
     return job
 
 
@@ -1602,7 +2227,10 @@ def finish_extend(cfg, job):
     src = asset(job["extend"]["source_id"])
     OUTPUTS.mkdir(exist_ok=True)
     part = OUTPUTS / f"{job['id']}_part.mp4"
-    comfy_download(cfg, job["video"], part)
+    if job.get("local_video"):
+        shutil.copyfile(OUTPUTS / job["local_video"], part)
+    else:
+        comfy_download(cfg, job["video"], part)
     full_src = OUTPUTS / f"{job['id']}_src.mp4"
     conform(LIBRARY / src["file"], full_src, job["width"], job["height"], src.get("has_audio"))
     name = f"{job['id']}_full.mp4"
@@ -1620,19 +2248,41 @@ def refresh_jobs(cfg):
         return _refresh_jobs(cfg)
 
 
+def estimate_tela(job, bstats):
+    lin, att = scales(job)
+    est_wall = float(bstats.get("wall") or 0.0)
+    if est_wall <= 0.0:
+        n_steps = max(1, int(job.get("steps") or 4))
+        est_wall = bstats["pre"] * lin + n_steps * bstats["low_step"] * att + bstats["post"] * lin + (12 if job.get("extend") else 0)
+    if job["status"] != "running" or not job.get("started"):
+        return "queued", 0, round(est_wall)
+    elapsed = max(0.0, time.time() - float(job["started"]))
+    remain = max(2.0, est_wall - elapsed)
+    pct = max(1, min(98, int(100.0 * elapsed / (elapsed + remain))))
+    stage = "decode" if pct >= 92 else "draw"
+    return stage, pct, round(remain)
+
+
 def _refresh_jobs(cfg):
     with lock:
         jobs = load_json(JOBS_PATH, [])
     pending = [j for j in jobs if j["status"] in ("queued", "running", "joining")]
     if pending:
-        try:
-            q = comfy(cfg, "/queue")
-        except OSError:
-            return jobs
-        running = {item[1] for item in q.get("queue_running", [])}
-        for job in pending:
-            if job["status"] == "joining":
-                continue
+        comfy_pending = [j for j in pending if j.get("engine") != "tela" and j["status"] != "joining"]
+        tela_pending = [j for j in pending if j.get("engine") == "tela" and j["status"] != "joining"]
+        running = set()
+        if comfy_pending:
+            try:
+                q = comfy(cfg, "/queue")
+                running = {item[1] for item in q.get("queue_running", [])}
+            except OSError:
+                comfy_pending = []
+        with _TELA_LOCK:
+            tela_active = set(_TELA_ACTIVE)
+        for job in tela_pending:
+            if job.get("id") not in tela_active and float(job.get("created") or 0) < SERVER_STARTED - 1:
+                job.update(status="error", error="服务已重启，该 Tela 渲染任务已中断", finished=time.time())
+        for job in comfy_pending:
             entry = history_entry(cfg, job["id"])
             if entry and job.get("mode") == "image":
                 learn_image(MONITOR.snapshot(job["id"]))
@@ -1661,16 +2311,25 @@ def _refresh_jobs(cfg):
                 job["status"] = "running"
         with lock:
             stored = {j["id"]: j for j in load_json(JOBS_PATH, [])}
-            stored.update({j["id"]: j for j in pending})
+            for j in pending:
+                if j.get("engine") == "tela" and j.get("status") not in ("error",):
+                    # Preserve background worker completions without overwriting newer disk state.
+                    continue
+                stored[j["id"]] = j
             jobs = sorted(stored.values(), key=lambda j: -j["created"])
             save_json(JOBS_PATH, jobs)
-    stats = load_json(STATS_PATH, DEFAULT_STATS)
+    stats_doc = load_json(STATS_PATH, DEFAULT_STATS)
     for job in jobs:
         if job["status"] in ("queued", "running"):
-            est = image_estimate if job.get("mode") == "image" else estimate
-            stage, percent, eta = est(job, MONITOR.snapshot(job["id"]), stats)
-            job["progress"] = {"stage": stage, "percent": percent, "eta": round(eta) if eta is not None else None,
-                               "live": MONITOR.connected}
+            bstats = stats_for_job(stats_doc, job)
+            if job.get("engine") == "tela":
+                stage, percent, eta = estimate_tela(job, bstats)
+                job["progress"] = {"stage": stage, "percent": percent, "eta": eta, "live": True}
+            else:
+                est = image_estimate if job.get("mode") == "image" else estimate
+                stage, percent, eta = est(job, MONITOR.snapshot(job["id"]), bstats)
+                job["progress"] = {"stage": stage, "percent": percent, "eta": round(eta) if eta is not None else None,
+                                   "live": MONITOR.connected}
         elif job["status"] == "joining":
             job["progress"] = {"stage": "join", "percent": 99, "eta": 5, "live": True}
     return jobs
@@ -1932,22 +2591,27 @@ def agent_worker(cfg, run_id, start=0, revise=None):
                 tray.append({"id": prev_asset, "use_audio": True, "extend": True})
             req = {"mode": "ref", "prompt": segment_prompt(plan, k), "tray": tray, "seconds": seg["seconds"],
                    "aspect": run["aspect"], "resolution": run["resolution"], "intensity": run.get("intensity", "off"),
-                   "skill": run.get("skill", ""), "fast": True, "seed": None}
+                   "skill": run.get("skill", ""), "fast": True, "seed": None,
+                   "decode_mode": run.get("decode_mode", "zero_vae")}
             segs = agent_runs_get(run_id)["segments"]
             segs[k] = {"status": "rewriting", "prompt": req["prompt"]}
             agent_update(run_id, segments=segs)
-            req["final_prompt"] = rewrite(cfg, req)["prompt"]
+            if not engine_capabilities(cfg).get("supports_local_rewriter") and cfg["rewriter"].get("provider", "local") == "local":
+                tagged_p, chosen_p, task_p, src_p = collect(cfg, req, req["prompt"])
+                req["final_prompt"] = raw_prompt(tagged_p, task_p, float(req["seconds"]), chosen_p, src_p)
+            else:
+                req["final_prompt"] = rewrite(cfg, req)["prompt"]
             job = generate(cfg, req)
             segs[k].update(status="generating", job=job["id"])
             agent_update(run_id, segments=segs)
             job = wait_job(cfg, job["id"], run_id)
             item = add_output_to_library(cfg, job["id"], run.get("folder"))
             prev_asset = item["id"]
-            segs[k].update(status="done", asset=item["id"], video=job.get("full_video") or None)
+            segs[k].update(status="done", asset=item["id"], video=job.get("full_video") or job.get("local_video") or None)
             agent_update(run_id, segments=segs)
         last = agent_runs_get(run_id)["segments"][-1]
         final_job = next((j for j in load_json(JOBS_PATH, []) if j["id"] == last.get("job")), {})
-        agent_update(run_id, status="done", final={"full_video": final_job.get("full_video"), "video": final_job.get("video")})
+        agent_update(run_id, status="done", final={"full_video": final_job.get("full_video"), "local_video": final_job.get("local_video"), "video": final_job.get("video")})
         agent_log(run_id, "完成 🎬")
     except Exception as e:
         agent_update(run_id, status="error", error=f"{type(e).__name__}: {e}")
@@ -1972,6 +2636,7 @@ def agent_start(cfg, b):
            "total": total, "aspect": b.get("aspect", "9:16") if b.get("aspect") != "auto" else "9:16",
            "resolution": b.get("resolution", "720P"), "intensity": b.get("intensity", "off"), "skill": b.get("skill", ""),
            "chain": bool(b.get("chain", True)), "folder": folder,
+           "decode_mode": normalize_decode_mode(b.get("decode_mode") or cfg.get("decode_mode")),
            "planner": b.get("planner") if b.get("planner") in ("openai", "gemini") else cfg["agent"]["provider"], "log": []}
     with AGENT_LOCK:
         runs = agent_runs()
@@ -2051,11 +2716,35 @@ class Handler(BaseHTTPRequestHandler):
                         break
                 if not isinstance(attn_status, dict):
                     attn_status = {}
-                if has_attention_backend_node(cfg):
+                caps = engine_capabilities(cfg)
+                if caps["variant"] != "tela" and has_attention_backend_node(cfg):
                     attn_status["node_ready"] = True
-                return self.send_json({"config": public_config(cfg), "skills": load_skills(cfg), "aspects": list(ASPECTS), "image_sizes": list(IMAGE_SIZES),
-                                       "lora_nodes": loras, "rewrite_seconds": stats["rewrite"], "attention_status": attn_status})
+                return self.send_json({"config": public_config(cfg), "capabilities": caps, "skills": load_skills(cfg),
+                                       "aspects": list(ASPECTS), "image_sizes": list(IMAGE_SIZES),
+                                       "lora_nodes": loras, "rewrite_seconds": stats.get("rewrite", 25.0),
+                                       "attention_status": attn_status})
+            if url.path == "/api/health":
+                variant = normalize_engine_variant(cfg.get("engine_variant"))
+                if variant == "tela":
+                    try:
+                        ht = tela_request(cfg, "GET", "/health", timeout=5)
+                        if isinstance(ht, dict) and ht.get("ready") is False:
+                            return self.send_json({"ok": False, "engine": "tela", "error": "Tela 引擎正在装载权重", "detail": ht}, 503)
+                        return self.send_json({"ok": True, "engine": "tela", "detail": ht})
+                    except Exception as e:
+                        return self.send_json({"ok": False, "engine": "tela", "error": str(e)}, 503)
+                try:
+                    st = comfy(cfg, "/system_stats", timeout=5)
+                    return self.send_json({"ok": True, "engine": variant, "detail": st})
+                except Exception as e:
+                    return self.send_json({"ok": False, "engine": variant, "error": str(e)}, 503)
             if url.path == "/api/models":
+                if normalize_engine_variant(cfg.get("engine_variant")) == "tela":
+                    try:
+                        out = tela_request(cfg, "GET", "/v1/models", timeout=5)
+                        return self.send_json([m.get("id") for m in (out.get("data") or []) if m.get("id")])
+                    except Exception:
+                        return self.send_json([])
                 info = comfy(cfg, "/object_info/CLIPLoader")
                 names = info["CLIPLoader"]["input"]["required"]["clip_name"][0]
                 return self.send_json([n for n in names if "qwen3.5" in n.lower() or "rewriter" in n.lower()])
@@ -2106,6 +2795,9 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/generate":
                 b = self.body_json()
                 return self.send_json(generate_image(cfg, b) if b.get("mode") == "image" else generate(cfg, b))
+            if url.path == "/api/jobs/refine":
+                b = self.body_json()
+                return self.send_json(refine_job(cfg, b["id"]))
             if url.path == "/api/agent/start":
                 return self.send_json(agent_start(cfg, self.body_json()))
             if url.path == "/api/agent/revise":
@@ -2115,8 +2807,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": True})
             if url.path == "/api/jobs/delete":
                 job_id = self.body_json()["id"]
+                removed = None
                 with lock:
-                    save_json(JOBS_PATH, [j for j in load_json(JOBS_PATH, []) if j["id"] != job_id])
+                    jobs_list = load_json(JOBS_PATH, [])
+                    kept = []
+                    for j in jobs_list:
+                        if j.get("id") == job_id:
+                            removed = j
+                        else:
+                            kept.append(j)
+                    save_json(JOBS_PATH, kept)
+                if isinstance(removed, dict):
+                    out_root = OUTPUTS.resolve()
+                    for key in ("local_video", "full_video"):
+                        val = removed.get(key)
+                        if val:
+                            p = (out_root / Path(val).name).resolve()
+                            if p.parent == out_root:
+                                p.unlink(missing_ok=True)
                 return self.send_json({"ok": True})
             if url.path == "/api/config":
                 new = self.body_json()

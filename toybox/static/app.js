@@ -24,7 +24,8 @@ const PICTURE_TRAY = new Set(["image", "agent"]);
 
 const state = {
   library: [], folders: [], folder: null, tray: [], libKind: "all", mode: "ref", first: null, last: null,
-  aspect: "auto", resolution: "720P", intensity: "off", imageSize: "1.3K", top: "video", videoMode: "ref",
+  aspect: "auto", resolution: "720P", intensity: "off", imageSize: "1.3K", decodeMode: "zero_vae", dwdMode: "2+1",
+  top: "video", videoMode: "ref",
   config: null, rewriteSig: null, busy: false, jobs: [], seenStatus: {}, videoTab: {},
 };
 
@@ -289,7 +290,10 @@ function setMode(mode) {
   $("#rewriteBox").hidden = isAgent || !$("#rewriteText").value;
   $("#framesArea").hidden = mode !== "frames";
   if (!state.busy) $("#btnGenerate").textContent = isImage ? "🖼 生成图片" : "🎬 生成视频";
-  if (state.config) checkRewriter();
+  if (state.config) {
+    applyCapabilities();
+    checkRewriter();
+  }
   $("#prompt").placeholder = PLACEHOLDER[mode];
   $("#extendNote").hidden = !(mode === "ref" && state.tray.some(t => t.extend));
   renderLibrary();
@@ -377,6 +381,7 @@ function requestBody() {
     first_id: state.mode === "frames" ? state.first : null, last_id: state.mode === "frames" ? state.last : null,
     seconds: +$("#seconds").value, aspect: state.aspect, resolution: state.resolution, intensity: state.intensity,
     skill: $("#skill").value, seed: $("#seed").value === "" ? null : +$("#seed").value, fast: $("#fastMode").checked,
+    decode_mode: state.decodeMode, dwd_mode: state.dwdMode,
   };
 }
 const signature = () => { const b = requestBody(); return JSON.stringify([b.mode, b.prompt, b.tray, b.first_id, b.last_id, b.mode === "image" ? 0 : b.seconds, b.skill]); };
@@ -479,10 +484,11 @@ function jobMedia(j) {
     const cheer = state.cheer?.has(j.id) ? `<img class="cheer" src="static/img/cheer.png" alt="">` : "";
     return `<div class="media">${cheer}<a href="${viewUrl(j.image)}" target="_blank"><img class="result" src="${viewUrl(j.image)}" alt=""></a></div>`;
   }
-  if (j.status === "done" && (j.video || j.full_video)) {
+  if (j.status === "done" && (j.video || j.full_video || j.local_video)) {
     const tabs = [];
     if (j.full_video) tabs.push(["full", "完整版", `outputs/${j.full_video}`]);
-    if (j.video) tabs.push(["part", j.full_video ? "只看新片段" : "视频", viewUrl(j.video)]);
+    if (j.local_video) tabs.push(["local", j.full_video ? "只看新片段" : "视频", `outputs/${j.local_video}`]);
+    else if (j.video) tabs.push(["part", j.full_video ? "只看新片段" : "视频", viewUrl(j.video)]);
     const pick = state.videoTab[j.id] || tabs[0][0];
     const cur = tabs.find(t => t[0] === pick) || tabs[0];
     const cheer = state.cheer?.has(j.id) ? `<img class="cheer" src="static/img/cheer.png" alt="">` : "";
@@ -522,18 +528,24 @@ function renderJobs() {
   // keep playing videos untouched: only re-render cards whose content changed
   const html = state.jobs.map(j => {
     const skill = j.skill ? (state.config?.skills.find(s => s.id === j.skill)?.title || j.skill) : "";
+    const decodeTag = j.mode !== "image" && (j.engine_variant === "dwd" || j.engine_variant === "tela")
+      ? `<span>${j.refined_from ? "💎 精出母带" : j.decode_mode === "zero_vae" ? "⚡ 零 VAE" : "💎 完整 VAE"}</span>`
+      : "";
+    const canRefine = j.status === "done" && j.mode !== "image" && j.decode_mode === "zero_vae" && j.refine_eligible;
     return `<div class="job" data-id="${j.id}">${jobMedia(j)}<div class="jbody">
       <div class="jmeta"><span class="st ${j.status}">${STATUS[j.status]}</span>
         <span class="task">${TASK_NAME[j.task] || "参考"}${j.extend ? "＋延伸" : ""}</span>
         <span>${j.width ? `${j.width}×${j.height}` : `${j.aspect} ${j.resolution}`}</span>
         ${j.mode === "image" ? `<span>${(j.refs || []).length} 张参考</span>` :
-          `<span>${j.seconds}s</span><span>${INTENSITY[j.intensity] || j.intensity}</span>${skill ? `<span>${esc(skill)}</span>` : ""}`}
+          `<span>${j.seconds}s</span>${decodeTag}<span>${INTENSITY[j.intensity] || j.intensity}</span>${skill ? `<span>${esc(skill)}</span>` : ""}`}
         <span>seed ${j.seed}</span><span>${new Date(j.created * 1000).toLocaleString()}</span></div>
       <div class="jprompt" title="${esc(j.prompt)}">${esc(j.prompt)}</div>
+      ${j.decode_fallback_reason ? `<div class="hint">${esc(j.decode_fallback_reason)}</div>` : ""}
       ${j.error ? `<div class="error">${esc(j.error)}</div>` : ""}${j.join_error ? `<div class="error">${esc(j.join_error)}</div>` : ""}
       <div class="jactions">
         <button class="pill small" data-act="reuse">加载设定</button>
         <button class="pill small" data-act="copy">复制提示词</button>
+        ${canRefine ? `<button class="pill small blue" data-act="refine" title="使用同一套 4 步权重与相同 Seed 切换完整 VAE 精出终稿">💎 同种子精出母带</button>` : ""}
         ${j.status === "done" && j.mode === "image" ? `<button class="pill small blue" data-act="tovideo" title="把这张图当首帧，直接生成视频">🎬 变成视频</button>` : ""}
         ${j.status === "done" ? `<button class="pill small mint" data-act="tolib">＋加入素材库</button>` : ""}
         <button class="pill small" data-act="del">移除</button>
@@ -569,6 +581,8 @@ function reuseJob(job) {
   state.first = job.first_id && assetById(job.first_id) ? job.first_id : null;
   state.last = job.last_id && assetById(job.last_id) ? job.last_id : null;
   state.aspect = job.aspect; state.resolution = job.resolution; state.intensity = job.intensity;
+  if (job.decode_mode) state.decodeMode = job.decode_mode;
+  if (job.dwd_mode) state.dwdMode = job.dwd_mode;
   $("#seconds").value = job.seconds; $("#secondsVal").textContent = job.seconds;
   $("#skill").value = job.skill || "";
   $("#seed").value = job.seed;
@@ -611,6 +625,7 @@ async function startAgent() {
   await api("api/agent/start", {
     instruction: prompt, images, total: +$("#agentSeconds").value, aspect: state.aspect,
     resolution: state.resolution, intensity: state.intensity, planner: $("#agentPlanner").value,
+    decode_mode: state.decodeMode,
   });
   toast("开始规划短片 🤖");
   loadRuns();
@@ -625,7 +640,7 @@ function runCard(r) {
     return `<div class="aseg"><div><div class="sno">第 ${i + 1} 段</div><div>${s.seconds}s</div><span class="sst ${st}">${SEG_STATUS[st] || st}</span></div>
       <div>${esc(s.action)}${lines}<div class="hint">结尾：${esc(s.end_state)}</div></div></div>`;
   }).join("");
-  const fin = r.final?.full_video ? `outputs/${r.final.full_video}` : r.final?.video ? viewUrl(r.final.video) : "";
+  const fin = r.final?.full_video ? `outputs/${r.final.full_video}` : r.final?.local_video ? `outputs/${r.final.local_video}` : r.final?.video ? viewUrl(r.final.video) : "";
   return `<div class="run" data-id="${r.id}">
     <h3>${esc(plan.title || r.instruction.slice(0, 30))}</h3>
     ${plan.logline ? `<div class="logline">${esc(plan.logline)}</div>` : ""}
@@ -656,25 +671,55 @@ async function loadRuns() {
   loadRuns.t = setTimeout(loadRuns, active ? 3000 : 15000);
 }
 
+function applyCapabilities() {
+  const caps = state.config?.capabilities || {
+    variant: "prism", supports_lora_intensity: true, supports_zero_vae: false,
+    supports_attention_backend: true, supports_image_tab: true, supports_local_rewriter: true,
+  };
+  const imgTab = $('#topTabs [data-top="image"]');
+  if (imgTab) {
+    imgTab.hidden = !caps.supports_image_tab;
+    if (!caps.supports_image_tab && state.top === "image") setTop("video");
+  }
+  const intensityOpt = $("#intensitySeg")?.closest(".opt");
+  if (intensityOpt) intensityOpt.hidden = !caps.supports_lora_intensity || state.mode === "image" || state.mode === "projects";
+  const fastOpt = $("#fastMode")?.closest(".opt");
+  if (fastOpt) fastOpt.hidden = caps.variant !== "prism" || state.top !== "video";
+  const dwdOpt = $("#dwdModeOpt");
+  if (dwdOpt) dwdOpt.hidden = caps.variant !== "dwd" || state.mode === "image" || state.mode === "agent" || state.mode === "projects";
+  const decOpt = $("#decodeOpt");
+  if (decOpt) decOpt.hidden = !caps.supports_zero_vae || state.mode === "image" || state.mode === "projects";
+  const pih3Hint = $("#pih3PromptHint");
+  if (pih3Hint) {
+    const showHint = caps.variant === "tela" && (state.mode === "frames" || state.mode === "text") && !$("#useRewrite").checked;
+    pih3Hint.hidden = !showHint;
+  }
+}
+
 // ------------------------------------------------------------ settings
 async function loadConfig() {
   state.config = await api("api/config");
+  if (state.config?.config?.decode_mode) state.decodeMode = state.config.config.decode_mode;
+  if (state.config?.config?.dwd_mode) state.dwdMode = state.config.config.dwd_mode;
   $("#skill").innerHTML = `<option value="">不使用</option>` +
     state.config.skills.map(s => `<option value="${s.id}">${esc(s.title)}</option>`).join("");
   $("#aspectSeg").innerHTML = `<button data-v="auto" title="首尾帧跟着首帧、延伸跟着原片；生图跟着第一张参考图">自动</button>` +
     state.config.aspects.map(a => `<button data-v="${a}">${a}</button>`).join("");
   $("#imgSizeSeg").innerHTML = (state.config.image_sizes || []).map(v => `<button data-v="${v}">${v}</button>`).join("");
   syncSegs();
+  applyCapabilities();
   checkRewriter();
 }
 
 // The rewriter is optional (Colab can skip its 7 GB download): without it, the switch turns off.
 async function checkRewriter() {
   const rw = state.config.config.rewriter;
+  const caps = state.config?.capabilities || { supports_local_rewriter: true };
   // pictures are rewritten with Qwen's own spec, which only remote providers run (the local 9B is H3-only)
   const imageLocal = state.mode === "image" && (rw.provider || "local") === "local";
-  let ok = !imageLocal && rw.provider && rw.provider !== "local";
-  if (!ok && !imageLocal) {
+  const noLocal = !caps.supports_local_rewriter && (rw.provider || "local") === "local";
+  let ok = !imageLocal && !noLocal && rw.provider && rw.provider !== "local";
+  if (!ok && !imageLocal && !noLocal && caps.supports_local_rewriter) {
     let models = [];
     try { models = await api("api/models"); } catch (e) { return; }
     ok = models.includes(rw.model);
@@ -684,14 +729,16 @@ async function checkRewriter() {
   else if (sw.disabled) sw.checked = true;
   sw.disabled = !ok;
   $("#btnRewrite").disabled = !ok;
-  sw.closest("label").title = ok ? "" : imageLocal ? "图片的改写要用 Gemini 或 OpenAI 端点（本地 9B 是视频专用）；Qwen 直接看得懂你的描述"
+  sw.closest("label").title = ok ? "" : noLocal ? "当前引擎档位未内置本地 9B 改写器，请在设定选择 Gemini 或 OpenAI 端点"
+    : imageLocal ? "图片的改写要用 Gemini 或 OpenAI 端点（本地 9B 是视频专用）；Qwen 直接看得懂你的描述"
     : "没有安装本地改写模型：可以在设定改用 Gemini 或 OpenAI 端点，或直接用你写的描述生成";
   const name = { local: "本地小模型", gemini: "Gemini", openai: "OpenAI 端点" }[rw.provider || "local"];
   sw.closest("label").lastChild.textContent = ` ✨ 提示词改写（${name}）`;
+  applyCapabilities();
 }
 
 function syncSegs() {
-  for (const [id, key] of [["#aspectSeg", "aspect"], ["#resSeg", "resolution"], ["#intensitySeg", "intensity"], ["#imgSizeSeg", "imageSize"]])
+  for (const [id, key] of [["#aspectSeg", "aspect"], ["#resSeg", "resolution"], ["#intensitySeg", "intensity"], ["#imgSizeSeg", "imageSize"], ["#decodeSeg", "decodeMode"], ["#dwdModeSeg", "dwdMode"]])
     for (const b of $(id).children) b.classList.toggle("active", b.dataset.v === state[key]);
 }
 
@@ -713,12 +760,22 @@ function keyPlaceholder(el, has) {
 }
 
 async function openSettings() {
-  const { config: c, lora_nodes } = state.config;
+  const { config: c, lora_nodes, capabilities: caps = {} } = state.config;
   const rw = c.rewriter;
+  const localRadio = document.querySelector('[name=provider][value="local"]');
+  if (localRadio) localRadio.disabled = caps.supports_local_rewriter === false;
+  if ($("#cfgLoraSection")) $("#cfgLoraSection").hidden = caps.supports_lora_intensity === false;
+  if ($("#cfgAttnSection")) $("#cfgAttnSection").hidden = caps.supports_attention_backend === false;
   let models = [];
-  try { models = await api("api/models"); } catch (e) { toast(e.message, true); }
-  if (!models.includes(rw.model)) models.unshift(rw.model);
-  $("#cfgModel").innerHTML = models.map(m => `<option ${m === rw.model ? "selected" : ""}>${esc(m)}</option>`).join("");
+  if (caps.supports_local_rewriter !== false) {
+    try { models = await api("api/models"); } catch (e) { toast(e.message, true); }
+    if (!models.includes(rw.model)) models.unshift(rw.model);
+    $("#cfgModel").innerHTML = models.map(m => `<option ${m === rw.model ? "selected" : ""}>${esc(m)}</option>`).join("");
+    $("#cfgModel").disabled = false;
+  } else {
+    $("#cfgModel").innerHTML = `<option value="">当前档位未内置本地 9B 改写模型（请用 Gemini / OpenAI）</option>`;
+    $("#cfgModel").disabled = true;
+  }
   $("#cfgThinking").checked = rw.thinking;
   $("#cfgMtp").value = rw.mtp;
   $("#cfgMaxLen").value = rw.max_length;
@@ -732,7 +789,8 @@ async function openSettings() {
   keyPlaceholder($("#cfgOaKey"), rw.openai.has_key);
   $("#cfgOaModel").value = rw.openai.model || "";
   for (const id of ["#gemResult", "#oaResult"]) { $(id).textContent = ""; $(id).className = "vres"; }
-  showProvider(rw.provider || "local");
+  const activeProv = (caps.supports_local_rewriter === false && (rw.provider || "local") === "local") ? "gemini" : (rw.provider || "local");
+  showProvider(activeProv);
   if ($("#cfgAttnBackend")) {
     $("#cfgAttnBackend").value = c.attention_backend || "comfy_kitchen";
   }
@@ -795,10 +853,11 @@ async function saveSettings() {
 async function checkComfy() {
   const el = $("#comfyStatus");
   try {
-    await api("api/models");
-    el.textContent = "ComfyUI 已连接"; el.className = "pill status ok";
+    const h = await api("api/health");
+    const label = h.engine === "tela" ? "Tela 引擎已连接" : h.engine === "dwd" ? "DWD · ComfyUI 已连接" : "ComfyUI 已连接";
+    el.textContent = label; el.className = "pill status ok";
   } catch (e) {
-    el.textContent = "ComfyUI 未连接"; el.className = "pill status bad";
+    el.textContent = "推理引擎未连接"; el.className = "pill status bad";
   }
 }
 
@@ -938,8 +997,9 @@ function bind() {
     if (mi) { e.preventDefault(); insertMention(menu.items[+mi.dataset.i].label, menu.start); }
   });
 
-  for (const [id, key] of [["#aspectSeg", "aspect"], ["#resSeg", "resolution"], ["#intensitySeg", "intensity"], ["#imgSizeSeg", "imageSize"]])
+  for (const [id, key] of [["#aspectSeg", "aspect"], ["#resSeg", "resolution"], ["#intensitySeg", "intensity"], ["#imgSizeSeg", "imageSize"], ["#decodeSeg", "decodeMode"], ["#dwdModeSeg", "dwdMode"]])
     $(id).addEventListener("click", e => { if (e.target.dataset.v) { state[key] = e.target.dataset.v; syncSegs(); } });
+  $("#useRewrite").addEventListener("change", applyCapabilities);
   $("#seconds").addEventListener("input", e => { $("#secondsVal").textContent = e.target.value; markStale(); });
   $("#skill").addEventListener("change", markStale);
   $("#btnRewrite").addEventListener("click", () => doRewrite().catch(e => toast(e.message, true)));
@@ -967,6 +1027,11 @@ function bind() {
     const act = e.target.dataset.act;
     try {
       if (act === "reuse") reuseJob(job);
+      if (act === "refine") {
+        toast("正在用同种子与同一套权重切换完整 VAE 精出母带…");
+        await api("api/jobs/refine", { id: job.id });
+        await loadJobs();
+      }
       if (act === "copy") { await navigator.clipboard.writeText(job.final_prompt); toast("已复制"); }
       if (act === "tolib") {
         toast("加入素材库中…");
