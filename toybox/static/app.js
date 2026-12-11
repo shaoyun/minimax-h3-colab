@@ -806,7 +806,7 @@ async function openSettings() {
       parts.push(`SageAttention 已就绪（来源：${ast.source || "已安装"}${ast.cache_key ? " · " + ast.cache_key : ""}）`);
     } else if (ast.error) {
       parts.push(`SageAttention 不可用（${ast.error}），已回退到 Comfy Kitchen INT8`);
-    } else if (!ast.spark_available) {
+    } else {
       parts.push("当前实例未预装 SageAttention；选择 SageAttention 时将自动回退至 Comfy Kitchen INT8（下次启动可在 ColabStudio 选择 SageAttention 触发单架构编译并缓存至 Drive）");
     }
     $("#cfgAttnStatus").textContent = parts.join("；") + "。";
