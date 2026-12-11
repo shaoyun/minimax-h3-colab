@@ -796,13 +796,20 @@ async function openSettings() {
   }
   if ($("#cfgAttnStatus")) {
     const ast = state.config.attention_status || c.attention_status || {};
-    if (ast.available) {
-      $("#cfgAttnStatus").textContent = `SageAttention 已就绪（来源：${ast.source || "已安装"}${ast.cache_key ? " · " + ast.cache_key : ""}），可与 Comfy Kitchen INT8 无缝切换对比。`;
-    } else if (ast.error) {
-      $("#cfgAttnStatus").textContent = `SageAttention 当前不可用（${ast.error}），已自动回退到 Comfy Kitchen INT8。`;
-    } else {
-      $("#cfgAttnStatus").textContent = "当前实例未预装 SageAttention；选择 SageAttention 时将自动回退至 Comfy Kitchen INT8（下次启动可在 ColabStudio 选择 SageAttention 触发单架构编译并缓存至 Drive）。";
+    const parts = [];
+    if (ast.spark_available) {
+      parts.push(`Spark Attention 已就绪（免编译块稀疏加速${ast.spark_text_and_audio ? " · 支持 Ref2VA 视觉参考稀疏化" : ""}）`);
+    } else if (c.attention_backend === "spark") {
+      parts.push("当前 ComfyUI 未检测到 Spark Attention，将自动回退 Sol-Attn / Comfy Kitchen INT8");
     }
+    if (ast.available) {
+      parts.push(`SageAttention 已就绪（来源：${ast.source || "已安装"}${ast.cache_key ? " · " + ast.cache_key : ""}）`);
+    } else if (ast.error) {
+      parts.push(`SageAttention 不可用（${ast.error}），已回退到 Comfy Kitchen INT8`);
+    } else if (!ast.spark_available) {
+      parts.push("当前实例未预装 SageAttention；选择 SageAttention 时将自动回退至 Comfy Kitchen INT8（下次启动可在 ColabStudio 选择 SageAttention 触发单架构编译并缓存至 Drive）");
+    }
+    $("#cfgAttnStatus").textContent = parts.join("；") + "。";
   }
   $("#cfgUrl").value = c.comfy_url;
   $("#cfgLoras").innerHTML = lora_nodes.map(l => `

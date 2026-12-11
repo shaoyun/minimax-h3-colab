@@ -78,6 +78,8 @@ class ToyboxMultiEngineTests(unittest.TestCase):
             self.assertEqual(wf_zero['dwd_dec']['class_type'], 'DWDUltraFrameDecode')
             self.assertEqual(wf_zero['dwd_cfg']['inputs']['mode'], '2+1 Fast (3 steps — Recommended)')
             self.assertIn('401', wf_zero)
+            self.assertEqual(wf_zero['401']['inputs']['chunks'], 2)
+            self.assertFalse(wf_zero['dwd_l']['inputs']['enable_sparse_attention'])
 
             wf_full, seed2, steps2, low2, dec2 = self.srv.build_dwd_generate(
                 cfg, 'hello <Picture 1>', chosen, 'Ref2VA',
@@ -321,6 +323,94 @@ class ToyboxMultiEngineTests(unittest.TestCase):
         gw = oa.OpenAIGateway(self.root, self.srv, mock.MagicMock())
         resolved = gw._ensure_cached_video_path(self.srv.load_config(), {'id': 'vid_1', 'local_video': 'tela_vid_1.mp4'})
         self.assertEqual(resolved.resolve(), local_mp4.resolve())
+
+    def test_spark_attention_prism_dwd_image_and_probe(self):
+        cfg = self.srv.load_config()
+        cfg['comfy_input_dir'] = str(self.root)
+        cfg['attention_backend'] = 'spark'
+        self.srv._SPARSE_NODE_STATE.update({'present': False, 'spark': False, 'text_and_audio': False})
+        self.srv._ATTN_NODE_STATE['ok'] = True
+
+        # 1. Negative probe must not stick; subsequent probe detects spark-attn & text_and_audio
+        sparse_obj = {
+            'BlockSparseAttention': {
+                'input': {
+                    'required': {
+                        'selection': ['COMFY_DYNAMICCOMBO_V3', {'options': [{'key': 'spark-attn'}, {'key': 'sol-attn'}]}],
+                        'sink_conditioning': [['exact_kv', 'exact_kv_and_rows', 'text_and_audio', 'off']],
+                    }
+                }
+            }
+        }
+        probes = [{}, sparse_obj]
+        with mock.patch.object(self.srv, 'comfy', side_effect=lambda *a, **kw: probes.pop(0)):
+            self.assertFalse(self.srv.probe_sparse_attention(cfg)['present'])
+            caps = self.srv.probe_sparse_attention(cfg)
+            self.assertEqual(caps, {'present': True, 'spark': True, 'text_and_audio': True})
+
+        # 2. PRISM Ref2VA with reference video -> 331 uses comfy_kitchen, 332 uses spark-attn + text_and_audio (no selection.tau)
+        with mock.patch.object(self.srv, 'has_chunk_ffn', return_value=True), \
+             mock.patch.object(self.srv, 'has_attention_backend_node', return_value=True), \
+             mock.patch.object(self.srv, 'probe_sparse_attention', return_value=caps):
+            chosen_vid = {'image': [{'id': 'i1', 'comfy_name': 'a.png'}], 'video': [{'id': 'v1', 'comfy_name': 'v.mp4', 'has_audio': False}], 'audio': []}
+            wf_prism, _ = self.srv.build_generate(cfg, 'prompt <Picture 1>', chosen_vid, 'Ref2VA', {'seconds': 5, 'seed': 1}, (1920, 1088))
+            self.assertEqual(wf_prism['401']['inputs']['chunks'], 2)
+            self.assertEqual(wf_prism['331']['inputs']['attention'], 'comfy_kitchen')
+            self.assertEqual(wf_prism['332']['class_type'], 'BlockSparseAttention')
+            self.assertEqual(wf_prism['332']['inputs']['selection'], 'spark-attn')
+            self.assertEqual(wf_prism['332']['inputs']['selection.keep_percent'], 20.0)
+            self.assertNotIn('selection.tau', wf_prism['332']['inputs'])
+            self.assertEqual(wf_prism['332']['inputs']['sink_conditioning'], 'text_and_audio')
+
+            # Single image Ref2VA & T2VA -> exact_kv_and_rows
+            chosen_1 = {'image': [{'id': 'i1', 'comfy_name': 'a.png'}], 'video': [], 'audio': []}
+            wf_1img, _ = self.srv.build_generate(cfg, 'prompt <Picture 1>', chosen_1, 'Ref2VA', {'seconds': 5, 'seed': 2}, (1280, 720))
+            self.assertEqual(wf_1img['332']['inputs']['sink_conditioning'], 'exact_kv_and_rows')
+
+            # 3+ images -> text_and_audio
+            chosen_3 = {'image': [{'id': f'i{k}', 'comfy_name': f'{k}.png'} for k in range(3)], 'video': [], 'audio': []}
+            wf_3img, _ = self.srv.build_generate(cfg, 'prompt', chosen_3, 'Ref2VA', {'seconds': 5, 'seed': 3}, (1280, 720))
+            self.assertEqual(wf_3img['332']['inputs']['sink_conditioning'], 'text_and_audio')
+
+            # 3. DWD spark vs comfy_kitchen fallback
+            cfg_dwd = dict(cfg, engine_variant='dwd')
+            wf_dwd_spark, *_ = self.srv.build_dwd_generate(
+                cfg_dwd, 'prompt', chosen_3, 'Ref2VA',
+                {'seconds': 5, 'dwd_mode': '2+1', 'decode_mode': 'zero_vae', 'seed': 4}, (1920, 1088),
+            )
+            self.assertFalse(wf_dwd_spark['dwd_l']['inputs']['enable_sparse_attention'])
+            self.assertEqual(wf_dwd_spark['401']['inputs']['chunks'], 2)
+            self.assertEqual(wf_dwd_spark['331']['inputs']['attention'], 'comfy_kitchen')
+            self.assertEqual(wf_dwd_spark['332']['inputs']['selection'], 'spark-attn')
+            self.assertEqual(wf_dwd_spark['332']['inputs']['dense_blocks'], '0, 1')
+            self.assertEqual(wf_dwd_spark['332']['inputs']['start_percent'], 0.0)
+            self.assertEqual(wf_dwd_spark['332']['inputs']['sink_conditioning'], 'text_and_audio')
+            self.assertEqual(wf_dwd_spark['dwd_g1']['inputs']['model'], ['332', 0])
+
+            cfg_dwd['attention_backend'] = 'comfy_kitchen'
+            wf_dwd_sol, *_ = self.srv.build_dwd_generate(
+                cfg_dwd, 'prompt', chosen_1, 'Ref2VA',
+                {'seconds': 5, 'dwd_mode': '2+1', 'decode_mode': 'zero_vae', 'seed': 5}, (1280, 720),
+            )
+            self.assertEqual(wf_dwd_sol['332']['inputs']['selection'], 'sol-attn')
+            self.assertEqual(wf_dwd_sol['332']['inputs']['selection.tau'], 1.0)
+            self.assertEqual(wf_dwd_sol['332']['inputs']['dense_blocks'], '0, 1')
+
+            # 4. Image graph uses comfy_kitchen when attention_backend=spark
+            with mock.patch.object(self.srv, 'library_index', return_value=[]):
+                img_cfg = json.loads(json.dumps(self.srv.DEFAULT_CONFIG))
+                img_cfg['attention_backend'] = 'spark'
+                img_cfg['image']['engine'] = 'ph3'
+                g_img = self.srv.image_graph(img_cfg, 'cat', 1024, 1024, [], 9)
+                self.assertEqual(g_img['iattn']['inputs']['attention'], 'comfy_kitchen')
+
+        # 5. Older ComfyUI without spark-attn keeps sol-attn in PRISM
+        with mock.patch.object(self.srv, 'has_chunk_ffn', return_value=False), \
+             mock.patch.object(self.srv, 'has_attention_backend_node', return_value=True), \
+             mock.patch.object(self.srv, 'probe_sparse_attention', return_value={'present': True, 'spark': False, 'text_and_audio': False}):
+            wf_old, _ = self.srv.build_generate(cfg, 'prompt', {'image': [], 'video': [], 'audio': []}, 'T2VA', {'seconds': 5, 'seed': 6}, (1280, 720))
+            self.assertEqual(wf_old['332']['inputs']['selection'], 'sol-attn')
+            self.assertEqual(wf_old['331']['inputs']['attention'], 'comfy_kitchen')
 
 
 if __name__ == '__main__':

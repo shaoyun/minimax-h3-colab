@@ -92,7 +92,7 @@ DEFAULT_CONFIG = {
     "extend": {"context_length": "22", "audio_context_length": 24, "tail_seconds": 3.0},
     # Colab: unload the 9B rewriter right after it answers, so it never sits in RAM next to the H3 models
     "free_after_rewrite": False,
-    # Attention backend for MiniMaxAttentionBackend node (comfy_kitchen | sage | pytorch)
+    # Attention backend (comfy_kitchen | spark | sage | pytorch)
     "attention_backend": "comfy_kitchen",
     # Active video engine variant: prism | dwd | tela
     "engine_variant": "prism",
@@ -1344,10 +1344,13 @@ def bypass(wf, node_id, port="model"):
 
 
 _ATTN_NODE_STATE = {"ok": False}
+_SPARSE_NODE_STATE = {"present": False, "spark": False, "text_and_audio": False}
 
 
 def normalize_attention_backend(value):
     key = str(value or "").strip().lower()
+    if key in {"spark", "spark_attn", "spark-attn", "spark attention", "sparkattention"}:
+        return "spark"
     if key in {"sage", "sageattention", "sage_attention", "sage attention"}:
         return "sage"
     if key in {"pytorch", "sdpa", "pytorch_attention", "pytorch attention"}:
@@ -1367,31 +1370,83 @@ def has_attention_backend_node(cfg):
     return _ATTN_NODE_STATE["ok"]
 
 
-def apply_attention_backend(wf, cfg):
+def probe_sparse_attention(cfg):
+    if _SPARSE_NODE_STATE["present"]:
+        return dict(_SPARSE_NODE_STATE)
+    caps = {"present": False, "spark": False, "text_and_audio": False}
+    try:
+        info = comfy(cfg, "/object_info/BlockSparseAttention", timeout=5)
+        node_info = (info or {}).get("BlockSparseAttention")
+        if isinstance(node_info, dict):
+            caps["present"] = True
+            req = ((node_info.get("input") or {}).get("required") or {})
+            sel = req.get("selection")
+            if isinstance(sel, (list, tuple)) and len(sel) > 1 and isinstance(sel[1], dict):
+                opts = sel[1].get("options") or []
+                caps["spark"] = any(isinstance(o, dict) and o.get("key") == "spark-attn" for o in opts)
+            sink = req.get("sink_conditioning")
+            if isinstance(sink, (list, tuple)) and sink and isinstance(sink[0], (list, tuple)):
+                caps["text_and_audio"] = "text_and_audio" in sink[0]
+            _SPARSE_NODE_STATE.update(caps)
+    except Exception:
+        pass
+    return caps
+
+
+def choose_spark_sink(task, chosen, sparse_caps):
+    if not sparse_caps.get("text_and_audio"):
+        return "exact_kv_and_rows"
+    chosen = chosen or {}
+    if task == "Ref2VA" and (len(chosen.get("video") or []) > 0 or len(chosen.get("image") or []) >= 3):
+        return "text_and_audio"
+    return "exact_kv_and_rows"
+
+
+def apply_attention_backend(wf, cfg, task=None, chosen=None):
     if not isinstance(wf, dict):
         return wf
     backend = normalize_attention_backend((cfg or {}).get("attention_backend"))
+    dense_backend = "comfy_kitchen" if backend == "spark" else backend
     if "331" in wf and isinstance(wf["331"], dict):
         if has_attention_backend_node(cfg):
             model_inp = (wf["331"].get("inputs") or {}).get("model")
             wf["331"] = {
                 "class_type": "MiniMaxAttentionBackend",
                 "inputs": {
-                    "attention": backend,
+                    "attention": dense_backend,
                     "model": model_inp,
                 },
             }
-        elif backend == "sage":
+        elif dense_backend == "sage":
             bypass(wf, "331")
-        elif backend == "pytorch":
+        elif dense_backend == "pytorch":
             wf["331"].setdefault("inputs", {})["attention"] = "pytorch attention"
         else:
             wf["331"].setdefault("inputs", {})["attention"] = "comfy kitchen attention"
+    if "332" in wf and isinstance(wf["332"], dict) and backend == "spark":
+        sparse_caps = probe_sparse_attention(cfg)
+        if sparse_caps["spark"]:
+            model_inp = (wf["332"].get("inputs") or {}).get("model")
+            wf["332"] = {
+                "class_type": "BlockSparseAttention",
+                "inputs": {
+                    "model": model_inp,
+                    "selection": "spark-attn",
+                    "selection.keep_percent": 20.0,
+                    "start_percent": 0.2,
+                    "end_percent": 1.0,
+                    "dense_blocks": "",
+                    "min_tokens": 12288,
+                    "extra_tokens": 0,
+                    "sink_conditioning": choose_spark_sink(task, chosen, sparse_caps),
+                    "verbose": True,
+                },
+            }
     elif "iu" in wf and "iattn" not in wf and has_attention_backend_node(cfg):
         wf["iattn"] = {
             "class_type": "MiniMaxAttentionBackend",
             "inputs": {
-                "attention": backend,
+                "attention": dense_backend,
                 "model": ["iu", 0],
             },
         }
@@ -1435,12 +1490,12 @@ def build_dwd_generate(cfg, final_text, chosen, task, req, size, src_job=None):
             "adapter_strength": 1.0,
             "shift_video": 12.0,
             "shift_audio": 6.0,
-            "enable_sparse_attention": True,
+            "enable_sparse_attention": False,
             "dense_blocks": "0, 1",
             "sparse_tau": 1.0,
             "sparse_start_percent": 0.0,
             "auto_download_if_missing": False,
-            "attention_preset": "Fast Sparse (dense 0,1 | tau 1.0 — Fastest)",
+            "attention_preset": "Full Dense (all 50 blocks — Slowest)",
         }},
         "dwd_c": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "type": "minimax", "device": "default"}},
         "dwd_v": {"class_type": "VAELoader", "inputs": {"vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"}},
@@ -1460,12 +1515,49 @@ def build_dwd_generate(cfg, final_text, chosen, task, req, size, src_job=None):
     }
 
     model_ref = ["dwd_l", 0]
+    backend = normalize_attention_backend(cfg.get("attention_backend"))
+    dense_backend = "comfy_kitchen" if backend == "spark" else backend
     if min(width, height) >= 1000 and has_chunk_ffn(cfg):
-        wf["401"] = {"class_type": "MiniMaxChunkFeedForward", "inputs": {"chunks": 4, "seq_threshold": 24576, "model": model_ref}}
+        wf["401"] = {"class_type": "MiniMaxChunkFeedForward", "inputs": {"chunks": 2, "seq_threshold": 24576, "model": model_ref}}
         model_ref = ["401", 0]
     if has_attention_backend_node(cfg):
-        wf["331"] = {"class_type": "MiniMaxAttentionBackend", "inputs": {"attention": normalize_attention_backend(cfg.get("attention_backend")), "model": model_ref}}
+        wf["331"] = {"class_type": "MiniMaxAttentionBackend", "inputs": {"attention": dense_backend, "model": model_ref}}
         model_ref = ["331", 0]
+    sparse_caps = probe_sparse_attention(cfg)
+    if backend == "spark" and sparse_caps["spark"]:
+        wf["332"] = {
+            "class_type": "BlockSparseAttention",
+            "inputs": {
+                "model": model_ref,
+                "selection": "spark-attn",
+                "selection.keep_percent": 20.0,
+                "start_percent": 0.0,
+                "end_percent": 1.0,
+                "dense_blocks": "0, 1",
+                "min_tokens": 12288,
+                "extra_tokens": 0,
+                "sink_conditioning": choose_spark_sink(task, chosen, sparse_caps),
+                "verbose": True,
+            },
+        }
+        model_ref = ["332", 0]
+    elif sparse_caps["present"]:
+        wf["332"] = {
+            "class_type": "BlockSparseAttention",
+            "inputs": {
+                "model": model_ref,
+                "selection": "sol-attn",
+                "selection.tau": 1.0,
+                "start_percent": 0.0,
+                "end_percent": 1.0,
+                "dense_blocks": "0, 1",
+                "min_tokens": 12288,
+                "extra_tokens": 256,
+                "sink_conditioning": "exact_kv_and_rows",
+                "verbose": False,
+            },
+        }
+        model_ref = ["332", 0]
 
     if task == "Ref2VA":
         for stage, nid, ref_sz, w_idx, h_idx in (("s1", "dwd_cond1", "match", 0, 1), ("s2", "dwd_cond2", "max", 2, 3)):
@@ -1795,7 +1887,7 @@ def build_generate(cfg, final_text, chosen, task, req, size, src_job=None):
     width, height = size
     if N_CHUNK in wf:
         if min(width, height) >= 1000 and has_chunk_ffn(cfg):
-            wf[N_CHUNK]["inputs"]["chunks"] = 4
+            wf[N_CHUNK]["inputs"]["chunks"] = 2
             wf[N_CHUNK]["inputs"]["seq_threshold"] = 24576
         else:
             bypass(wf, N_CHUNK)
@@ -1865,7 +1957,7 @@ def build_generate(cfg, final_text, chosen, task, req, size, src_job=None):
             bypass(wf, node_id)
         else:
             node["inputs"]["strength_model"] = round(node["inputs"]["strength_model"] * mult, 4)
-    apply_attention_backend(wf, cfg)
+    apply_attention_backend(wf, cfg, task=task, chosen=chosen)
     return wf, wf[N_SAMPLER]["inputs"]["seed"]
 
 
@@ -2717,8 +2809,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(attn_status, dict):
                     attn_status = {}
                 caps = engine_capabilities(cfg)
-                if caps["variant"] != "tela" and has_attention_backend_node(cfg):
-                    attn_status["node_ready"] = True
+                if caps["variant"] != "tela":
+                    if has_attention_backend_node(cfg):
+                        attn_status["node_ready"] = True
+                    sc = probe_sparse_attention(cfg)
+                    attn_status["spark_available"] = bool(sc.get("spark"))
+                    attn_status["spark_text_and_audio"] = bool(sc.get("text_and_audio"))
                 return self.send_json({"config": public_config(cfg), "capabilities": caps, "skills": load_skills(cfg),
                                        "aspects": list(ASPECTS), "image_sizes": list(IMAGE_SIZES),
                                        "lora_nodes": loras, "rewrite_seconds": stats.get("rewrite", 25.0),

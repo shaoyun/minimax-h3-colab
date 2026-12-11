@@ -227,9 +227,10 @@
       </fieldset>
       <fieldset id="cfgAttnSection">
         <legend>⚡ 注意力加速后端</legend>
-        <label>密集注意力实现
+        <label>注意力实现
           <select id="cfgAttnBackend">
             <option value="comfy_kitchen">Comfy Kitchen INT8（默认 · 免编译）</option>
+            <option value="spark">Spark Attention（块稀疏加速 · ComfyUI v0.48+ · 免编译）</option>
             <option value="sage">SageAttention（INT8/FP8 加速）</option>
             <option value="pytorch">PyTorch 原生（基线对比）</option>
           </select>
